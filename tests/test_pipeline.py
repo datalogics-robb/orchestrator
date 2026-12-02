@@ -382,6 +382,43 @@ def _feature_config(config_dict: dict, config_path: Path, **feature: object) -> 
     config_path.write_text(yaml.safe_dump(config_dict))
 
 
+@pytest.mark.usefixtures("fake_runners")
+async def test_tasks_behind_a_paused_dependency_stay_queued(config_path: Path, config_dict: dict) -> None:
+    _feature_config(config_dict, config_path, spec_review=False)
+    cfg = load_config(config_path)
+    keys = ["PROJ-1", "PROJ-2", "PROJ-3"]
+    tracker = fakes.FakeTracker({k: fakes.issue(k, issue_type="Story") for k in keys})
+    rt = build_runtime(cfg, config_path, dry_run=True, keep_worktrees=True, tracker=tracker)
+    rt.store.create_run(rt.run_id, config_path, keys, True)
+    specs = [
+        TaskSpec(await tracker.get_issue("PROJ-1"), []),
+        TaskSpec(await tracker.get_issue("PROJ-2"), ["PROJ-1"]),
+        TaskSpec(await tracker.get_issue("PROJ-3"), ["PROJ-2"]),
+    ]
+    fakes.SCRIPT["worker"].append(SPEC)
+    results = {t.key: t for t in await run_all(rt, specs)}
+    # PROJ-3 waits for PROJ-2, which waits for the approval of PROJ-1: neither has ended, so neither is blocked
+    assert {k: t.state for k, t in results.items()} == {
+        "PROJ-1": "AWAITING_APPROVAL",
+        "PROJ-2": "QUEUED",
+        "PROJ-3": "QUEUED",
+    }
+    assert results["PROJ-3"].error is None
+    assert len(fakes.CALLS["worker"]) == 1
+
+
+def test_a_task_blocked_before_it_started_reopens_as_queued() -> None:
+    from orchestrator.pipeline.scheduler import reopen
+    from orchestrator.pipeline.task import TaskState
+
+    task = TaskState(key="PROJ-2")
+    task.outcome, task.error = "blocked", "depends on PROJ-1, which ended BLOCKED"
+    task.transition("BLOCKED")
+    reopen(task)
+    # QUEUED, not a stage: the run still has to announce the start of work on the issue
+    assert task.state == "QUEUED" and task.error is None and task.outcome == ""
+
+
 def _failing_until(flag: Path) -> str:
     return f"{fakes.PYQ} -c \"import os, sys; sys.exit(0 if os.path.exists('{flag.as_posix()}') else 1)\""
 

@@ -15,12 +15,15 @@ STAGES = {**stages.STAGES, **feature.STAGES}
 
 
 def reopen(task: TaskState) -> None:
-    """Put a FAILED or BLOCKED task back at the last stage it was in, so a resume continues from there."""
+    """Put a FAILED or BLOCKED task back at the last stage it was in, so a resume continues from there.
+
+    A task that ended before it started (a dependency ended badly) is queued again.
+    """
     if not task.terminal:
         return
     previous = task.stopped_at
     task.outcome, task.error, task.findings_path = "", None, None
-    task.transition(previous or "CONTEXT")  # type: ignore[arg-type]
+    task.transition(previous or "QUEUED")  # type: ignore[arg-type]
 
 
 def reopen_with_instruction(task: TaskState, instruction: str, by: str) -> None:
@@ -168,8 +171,9 @@ async def run_all(
         for dep in spec.depends_on:
             if dep in done_events:
                 await done_events[dep].wait()
-                if tasks[dep].paused:
-                    # the dependency waits for a person; this task stays queued for the resume
+                if not tasks[dep].terminal:
+                    # the dependency waits for a person, or for a task that does; this one stays
+                    # queued for the resume
                     done_events[spec.key].set()
                     return task
                 if tasks[dep].state != "DONE":
