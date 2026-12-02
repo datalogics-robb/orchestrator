@@ -25,6 +25,7 @@ import time
 from collections.abc import Callable, Generator
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Protocol
 
 import uvicorn
 
@@ -40,9 +41,6 @@ from orchestrator.web.api import Health, create_app
 from orchestrator.web.runs import RunManager
 from orchestrator.web.status import DaemonInfo
 
-PIDFILE = "serve.pid"
-STOPFILE = "serve.stop"
-LOGFILE = "serve.log"
 READY_TIMEOUT = 600.0
 DETACH_TOKEN_ENV = "ORCHESTRATOR_DETACH_TOKEN"
 """Set by `detach` for the daemon it starts, which writes it into its record.
@@ -93,19 +91,44 @@ class PidLock:
             self._fd = None
 
 
-def pidfile(cfg: Config) -> Path:
-    return cfg.resolved_state_dir / PIDFILE
+@dataclass(frozen=True)
+class DaemonFiles:
+    """Where one daemon keeps its pidfile, stopfile, and log: `<state_dir>/<name>.pid` and so on."""
+
+    state_dir: Path
+    name: str = "serve"
+
+    @property
+    def pid(self) -> Path:
+        return self.state_dir / f"{self.name}.pid"
+
+    @property
+    def stop(self) -> Path:
+        return self.state_dir / f"{self.name}.stop"
+
+    @property
+    def log(self) -> Path:
+        return self.state_dir / f"{self.name}.log"
 
 
-def stopfile(cfg: Config) -> Path:
-    return cfg.resolved_state_dir / STOPFILE
+def files_for(where: Config | DaemonFiles) -> DaemonFiles:
+    """The `serve` daemon's files for a config, or the given files as they are."""
+    return where if isinstance(where, DaemonFiles) else DaemonFiles(where.resolved_state_dir)
 
 
-def logfile(cfg: Config) -> Path:
-    return cfg.resolved_state_dir / LOGFILE
+def pidfile(cfg: Config | DaemonFiles) -> Path:
+    return files_for(cfg).pid
 
 
-def read_record(cfg: Config) -> DaemonRecord | None:
+def stopfile(cfg: Config | DaemonFiles) -> Path:
+    return files_for(cfg).stop
+
+
+def logfile(cfg: Config | DaemonFiles) -> Path:
+    return files_for(cfg).log
+
+
+def read_record(cfg: Config | DaemonFiles) -> DaemonRecord | None:
     """The running daemon's record, or None when no process holds the lock (a leftover file is ignored)."""
     path = pidfile(cfg)
     if not path.exists():
@@ -283,7 +306,11 @@ async def serve(
         lock.release()
 
 
-async def watch_stopfile(path: Path, server: _Server) -> None:
+class Stoppable(Protocol):
+    should_exit: bool
+
+
+async def watch_stopfile(path: Path, server: Stoppable) -> None:
     """Shut down, as SIGTERM would, when `path` appears: how `--stop` reaches the daemon on Windows."""
     while not server.should_exit:
         if path.exists():
@@ -293,8 +320,8 @@ async def watch_stopfile(path: Path, server: _Server) -> None:
         await asyncio.sleep(0.5)
 
 
-def detach(cfg: Config, argv: list[str], say: Callable[[str], None] = print) -> int:
-    """Start `serve` again in its own session with output to serve.log; return once it is listening."""
+def detach(cfg: Config | DaemonFiles, argv: list[str], say: Callable[[str], None] = print) -> int:
+    """Start the daemon `argv` names in its own session with output to its log; return once it is ready."""
     log_path = logfile(cfg)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ)
@@ -327,10 +354,10 @@ def detach(cfg: Config, argv: list[str], say: Callable[[str], None] = print) -> 
     return 1
 
 
-def stop(cfg: Config, say: Callable[[str], None] = print) -> int:
+def stop(cfg: Config | DaemonFiles, say: Callable[[str], None] = print) -> int:
     record = read_record(cfg)
     if record is None or not record.pid:
-        say(f"no daemon is serving {cfg.resolved_state_dir}")
+        say(f"no daemon is serving {files_for(cfg).state_dir}")
         return 1
     if sys.platform == "win32":
         stopfile(cfg).touch()

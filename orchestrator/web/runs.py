@@ -12,6 +12,9 @@ so nothing else drives it meanwhile, runs the worker read-only, and hands the ru
 it had. An instruction (`instruct`) reopens one BLOCKED task with the operator's text and resumes the
 run. An approval or a revision (`approve`, `revise`) moves one paused feature task on with the
 operator's decisions and resumes the run.
+
+A `RunListener` hears what the manager's runs do, as it happens: each task's progress, each answer
+from a worker, and each run's end. The Slack bot posts these to the issue's thread.
 """
 
 from __future__ import annotations
@@ -23,7 +26,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Protocol
 
 from orchestrator.config.schema import Config
 from orchestrator.intake.base import KEY_PATTERN, ExplicitKeys, TaskSpec
@@ -48,6 +51,19 @@ LoginProbe = Callable[[], Awaitable[list[str]]]
 
 Decision = Literal["approve", "revise"]
 """What a person says to a paused feature task: accept what it wrote, or send it back."""
+
+
+class RunListener(Protocol):
+    """Told what the manager's runs do. Called on the event loop; must return at once and never raise."""
+
+    def event(self, run_id: str, key: str, state: str, note: str) -> None:
+        """A task entered `state`; for a task that ended, `note` is its error or PR URL."""
+
+    def answered(self, run_id: str, key: str, entry: dict[str, str]) -> None:
+        """The worker answered a question, or could not: a conversation entry of kind answer or error."""
+
+    def run_ended(self, run_id: str, status: RunStatus) -> None:
+        """The manager stopped driving the run, leaving it in `status`."""
 
 
 class ControlError(Exception):
@@ -111,6 +127,10 @@ def _decide(
         raise ControlError(str(e), 409) from e
 
 
+def _answered(run_id: str, key: str, entry: dict[str, str]) -> Callable[[RunListener], None]:
+    return lambda listener: listener.answered(run_id, key, entry)
+
+
 class RunManager:
     def __init__(
         self,
@@ -122,6 +142,7 @@ class RunManager:
         login_probe: LoginProbe | None = None,
         tracker_factory: Callable[[], Tracker] | None = None,
         login_retry_seconds: float = LOGIN_RETRY_SECONDS,
+        listener: RunListener | None = None,
     ) -> None:
         self.cfg = cfg
         self.config_path = config_path
@@ -130,6 +151,7 @@ class RunManager:
         self.login_probe = login_probe
         self.tracker_factory = tracker_factory
         self.login_retry_seconds = login_retry_seconds
+        self.listener = listener
         self.last_login_ok: float | None = None
         """`time.monotonic()` of the last successful login probe."""
         self._slots = asyncio.Semaphore(cfg.web.max_concurrent_runs)
@@ -358,6 +380,7 @@ class RunManager:
             await asyncio.sleep(0)
 
     async def _answer(self, rt: Runtime, task: TaskState, question: str, left: RunStatus) -> None:
+        said = len(task.conversation)
         try:
             await operator.answer(rt, task, question)
             self.log(f"run {rt.run_id} {task.key}: answered")
@@ -377,6 +400,8 @@ class RunManager:
             rt.store.release_run(rt.run_id, left)
             await rt.aclose()
             self._runs.pop(rt.run_id, None)
+            for entry in task.conversation[said:]:
+                self._tell(_answered(rt.run_id, task.key, entry))
 
     async def resume_interrupted(self, scan: int = 50) -> list[str]:
         """Queue every interrupted run a daemon was driving (`web.resume_on_start`). Returns their ids."""
@@ -425,6 +450,7 @@ class RunManager:
 
         def on_event(key: str, state: str, note: str) -> None:
             self.log(rt.redactor.redact(f"run {rt.run_id} {key} {state} {note}".rstrip()))
+            self._tell(lambda li: li.event(rt.run_id, key, state, rt.redactor.redact(note)))
 
         rt.on_event = on_event
         try:
@@ -454,6 +480,16 @@ class RunManager:
             rt.store.release_run(rt.run_id, left)
             await rt.aclose()
             self._runs.pop(rt.run_id, None)
+            self._tell(lambda li: li.run_ended(rt.run_id, left))
+
+    def _tell(self, call: Callable[[RunListener], None]) -> None:
+        """Pass news to the listener; a listener's failure is logged, never allowed to stop a run."""
+        if self.listener is None:
+            return
+        try:
+            call(self.listener)
+        except Exception as e:  # noqa: BLE001 - the listener is a reporter, not part of the run
+            self.log(f"run listener failed: {e!r}")
 
     async def _wait_for_logins(self, run_id: str) -> None:
         """Every task would fail at its first agent call on an expired login, so the run waits instead."""

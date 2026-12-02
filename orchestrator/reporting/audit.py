@@ -19,6 +19,9 @@ class Redactor:
         if value and len(value) >= 6:
             self._secrets.add(value)
 
+    def merge(self, other: Redactor) -> None:
+        self._secrets |= other._secrets
+
     def redact(self, text: str) -> str:
         for s in self._secrets:
             text = text.replace(s, "<redacted>")
