@@ -69,21 +69,15 @@ def _agent_env(rt: Runtime, role: Role, task: TaskState, wt_path: Path, run_dir:
     extra[TASK_ENV] = task.key
     extra[RUN_ENV] = rt.run_id
     extra["PIP_CACHE_DIR"] = str(rt.cfg.cache_dir / "pip")
-    prepend = [bin_dir]
-    venv_bin = worktree_venv_bin(wt_path)
-    if venv_bin:
-        prepend.append(venv_bin)
-    return build_env(secrets=rr.secrets, extra=extra, prepend_path=prepend)
+    return build_env(
+        secrets=rr.secrets, extra=extra, prepend_path=[bin_dir], venv_bin=worktree_venv_bin(wt_path)
+    )
 
 
 def _build_env(rt: Runtime, task: TaskState, wt_path: Path) -> dict[str, str]:
     extra = dict(rt.cfg.build.env)
     extra["PIP_CACHE_DIR"] = str(rt.cfg.cache_dir / "pip")
-    prepend = []
-    venv_bin = worktree_venv_bin(wt_path)
-    if venv_bin:
-        prepend.append(venv_bin)
-    return build_env(extra=extra, prepend_path=prepend)
+    return build_env(extra=extra, venv_bin=worktree_venv_bin(wt_path))
 
 
 async def run_gate(

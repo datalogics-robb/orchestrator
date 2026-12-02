@@ -242,6 +242,19 @@ async def test_run_streams_output_and_exit_code_with_the_platform_env(tmp_path: 
 
 
 @posix_node
+async def test_run_activates_the_task_venv(tmp_path: Path) -> None:
+    client = NodeClient(_machine(tmp_path, None), DirectTransport())
+    await client.prepare("r1", "PROJ-1", "abcdef1", "unused", "develop")
+    venv = tmp_path / "machine-root" / "r1" / "PROJ-1" / "src" / "python-env-node"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "bin" / "python").symlink_to(sys.executable)
+    script = "import os; print(os.environ['VIRTUAL_ENV']); print(os.environ['PATH'].split(os.pathsep)[0])"
+    out = await client.run("r1", "PROJ-1", "j1", ["python", "-c", script], {}, 60)
+    assert out.exit_code == 0, out.stderr
+    assert [Path(line).resolve() for line in out.stdout.split()] == [venv.resolve(), (venv / "bin").resolve()]
+
+
+@posix_node
 async def test_a_timeout_kills_the_job_on_the_machine(tmp_path: Path) -> None:
     client = NodeClient(_machine(tmp_path, None), DirectTransport())
     await client.prepare("r1", "PROJ-1", "abcdef1", "unused", "develop")

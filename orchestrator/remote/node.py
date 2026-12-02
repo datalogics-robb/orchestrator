@@ -36,7 +36,7 @@ import tarfile
 import threading
 import time
 
-VERSION = 1
+VERSION = 2
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 KEEP_ENV = ("HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "SHELL", "TMPDIR", "PATH")
 KILL_GRACE_SECONDS = 10
@@ -275,6 +275,7 @@ def op_run(args: argparse.Namespace) -> int:
     venv = _venv_bin(src)
     if venv:
         env["PATH"] = venv + os.pathsep + env.get("PATH", "/usr/bin:/bin")
+        env["VIRTUAL_ENV"] = os.path.dirname(venv)
     try:
         proc = subprocess.Popen(args.argv, cwd=src, env=env, stdin=subprocess.DEVNULL, start_new_session=True)
     except FileNotFoundError:

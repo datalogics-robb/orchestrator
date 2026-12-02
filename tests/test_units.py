@@ -302,6 +302,14 @@ def test_build_env_scrubs() -> None:
     assert env["PATH"].startswith(str(Path("/tools")) + os.pathsep)
 
 
+def test_build_env_activates_the_worktree_venv() -> None:
+    venv_bin = Path("/wt") / "python-env-host" / "bin"
+    base = {"PATH": "/usr/bin", "VIRTUAL_ENV": "/orchestrator-venv"}
+    env = build_env(base, prepend_path=[Path("/tools")], venv_bin=venv_bin)
+    assert env["VIRTUAL_ENV"] == str(venv_bin.parent)
+    assert env["PATH"].split(os.pathsep) == [str(Path("/tools")), str(venv_bin), "/usr/bin"]
+
+
 def test_redactor() -> None:
     r = Redactor()
     r.add("supersecret")

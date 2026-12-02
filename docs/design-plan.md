@@ -845,7 +845,8 @@ from any environment belonging to a target project, and the two never mix.
   and runs `build.setup` under the build semaphore. For non-Python targets this step is
   simply absent.
 - **Agents never see the orchestrator's venv.** The scrubbed environment (section 7.2)
-  builds `PATH` from the worktree's own venv `bin` if one exists, then the system paths.
+  activates the worktree's own venv if one exists (its `bin` leads `PATH` and `VIRTUAL_ENV`
+  names it), then adds the system paths.
   The orchestrator's `python-env-*` directory, its `VIRTUAL_ENV`, and any `PYTHON*`
   variables are removed, so the worker's `python` and `pytest` resolve to the target
   project's interpreter, never the orchestrator's.
