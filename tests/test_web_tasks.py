@@ -1,8 +1,9 @@
-"""A task's detail view, and the operator's questions and instructions to its worker."""
+"""A task's detail view, the operator's questions and instructions to its worker, and approvals."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 
 import pytest
@@ -15,6 +16,7 @@ from orchestrator.web import status as status_module
 from orchestrator.web.runs import RunManager
 from orchestrator.web.status import task_actions
 from tests import fakes
+from tests.test_pipeline import SPEC, _failing_until, _feature_config
 from tests.test_web import _config, _daemon_app, _states
 
 BLOCKED_OUTPUT = {
@@ -133,22 +135,115 @@ def test_reopening_with_an_instruction_returns_to_the_worker() -> None:
 
 
 @pytest.mark.parametrize(
-    ("state", "workflow", "run_status", "worktree", "expected"),
+    ("state", "workflow", "run_status", "worktree", "revision", "expected"),
     [
-        ("BLOCKED", "bugfix", "finished", True, ["ask", "instruct"]),
-        ("BLOCKED", "bugfix", "finished", False, ["instruct"]),
-        ("BLOCKED", "feature", "finished", True, ["ask"]),
-        ("BLOCKED", "bugfix", "running", True, []),
-        ("BLOCKED", "bugfix", "queued", True, []),
-        ("FAILED", "bugfix", "interrupted", True, ["ask"]),
-        ("DONE", "bugfix", "finished", False, []),
+        ("BLOCKED", "bugfix", "finished", True, 0, ["ask", "instruct"]),
+        ("BLOCKED", "bugfix", "finished", False, 0, ["instruct"]),
+        ("BLOCKED", "feature", "finished", True, 0, ["ask"]),
+        ("BLOCKED", "bugfix", "running", True, 0, []),
+        ("BLOCKED", "bugfix", "queued", True, 0, []),
+        ("FAILED", "bugfix", "interrupted", True, 0, ["ask"]),
+        ("DONE", "bugfix", "finished", False, 0, []),
+        ("AWAITING_APPROVAL", "feature", "paused", True, 0, ["ask", "approve", "revise"]),
+        ("AWAITING_APPROVAL", "feature", "paused", True, 2, ["ask", "approve"]),  # no revision left
+        ("RED_REVIEW", "feature", "paused", True, 2, ["ask", "approve", "revise"]),
+        ("AWAITING_APPROVAL", "feature", "running", True, 0, []),  # its worker is answering a question
     ],
 )
 def test_task_actions(
-    state: str, workflow: str, run_status: str, worktree: bool, expected: list[str]
+    state: str, workflow: str, run_status: str, worktree: bool, revision: int, expected: list[str]
 ) -> None:
-    task = TaskState(key="PROJ-1", state=state, workflow=workflow)  # type: ignore[arg-type]
-    assert task_actions(task, run_status, worktree) == expected  # type: ignore[arg-type]
+    task = TaskState(key="PROJ-1", state=state, workflow=workflow, spec_revision=revision)  # type: ignore[arg-type]
+    assert task_actions(task, run_status, worktree, 2) == expected  # type: ignore[arg-type]
+
+
+# --- approvals ----------------------------------------------------------------------------
+
+
+async def _paused_run(cfg: Config, config_path: Path, store: Store) -> tuple[RunManager, str]:
+    """A dry run whose one feature task, PROJ-1, has written its specification and waits for approval."""
+    tracker = fakes.FakeTracker({"PROJ-1": fakes.issue("PROJ-1", issue_type="Story")})
+    runs = RunManager(cfg, config_path, store, tracker_factory=lambda: tracker)
+    fakes.SCRIPT["worker"].append(SPEC)
+    submitted = await runs.submit(["PROJ-1"], workflow=None, dry_run=True, client="test")
+    await asyncio.wait_for(runs.wait(submitted.run_id), 120)
+    assert _states(store, submitted.run_id) == {"PROJ-1": "AWAITING_APPROVAL"}
+    return runs, submitted.run_id
+
+
+@pytest.mark.usefixtures("fake_runners")
+async def test_a_specification_is_reviewed_and_approved_from_the_page(
+    config_path: Path, config_dict: dict, tmp_path: Path
+) -> None:
+    _feature_config(config_dict, config_path, spec_review=False)
+    cfg = _config(config_dict)
+    store = Store(cfg.db_path)
+    runs, run_id = await _paused_run(cfg, config_path, store)
+    flag = tmp_path / "frob.implemented"
+    done = {"status": "completed", "changed_paths": ["agent_change.txt"], "test_rationale": ""}
+    fakes.SCRIPT["worker"].extend(
+        [
+            {**done, "_write": "test_frob", "summary": "tests", "tests_selected": [_failing_until(flag)]},
+            {**done, "_touch": str(flag), "_write": "frob", "summary": "implemented", "tests_selected": []},
+        ]
+    )
+    async with _daemon_app(cfg, config_path, runs, store) as client:
+        waiting = (await client.get("/api/approvals")).json()["approvals"]
+        d = (await client.get(f"/api/runs/{run_id}/tasks/PROJ-1")).json()
+        r = await client.post(
+            f"/api/runs/{run_id}/tasks/PROJ-1/approve", json={"decisions": " Yes: frob is on by default. "}
+        )
+        assert r.status_code == 202, r.text
+        await asyncio.wait_for(runs.wait(run_id), 120)
+        after = (await client.get(f"/api/runs/{run_id}/tasks/PROJ-1")).json()
+        none_waiting = (await client.get("/api/approvals")).json()["approvals"]
+        again = await client.post(f"/api/runs/{run_id}/tasks/PROJ-1/approve", json={})
+        missing = await client.post(f"/api/runs/{run_id}/tasks/PROJ-9/approve", json={})
+    assert [(a["run_id"], a["key"], a["what"], a["actions"]) for a in waiting] == [
+        (run_id, "PROJ-1", "specification", ["approve", "revise"])
+    ]
+    assert waiting[0]["run_status"] == "paused" and waiting[0]["state"] == "AWAITING_APPROVAL"
+    assert d["review"]["name"] == "spec.md" and "Should frob be on by default?" in d["review"]["markdown"]
+    assert d["actions"] == ["ask", "approve", "revise"] and "specification is written" in d["headline"]
+    assert after["state"] == "DONE", after["reason"]
+    assert after["review"] is None and after["decisions"] == "Yes: frob is on by default."
+    assert none_waiting == []
+    assert "frob is on by default" in fakes.CALLS["reviewer"][-1].prompt
+    assert again.status_code == 409 and "not awaiting approval" in again.json()["detail"]
+    assert missing.status_code == 404
+    audit = [
+        json.loads(line) for line in (cfg.runs_dir / run_id / "audit.jsonl").read_text("utf-8").splitlines()
+    ]
+    approved = next(e for e in audit if e["event"] == "approve")
+    assert approved["client"] == "127.0.0.1" and approved["state"] == "TEST_WRITING"
+
+
+@pytest.mark.usefixtures("fake_runners")
+async def test_a_specification_is_sent_back_until_its_revisions_are_used(
+    config_path: Path, config_dict: dict
+) -> None:
+    _feature_config(config_dict, config_path, spec_review=False, spec_revisions=1)
+    cfg = _config(config_dict)
+    store = Store(cfg.db_path)
+    runs, run_id = await _paused_run(cfg, config_path, store)
+    fakes.SCRIPT["worker"].append({**SPEC, "summary": "Add a frob option, on by default."})
+    async with _daemon_app(cfg, config_path, runs, store) as client:
+        blank = await client.post(f"/api/runs/{run_id}/tasks/PROJ-1/revise", json={"decisions": "  "})
+        r = await client.post(
+            f"/api/runs/{run_id}/tasks/PROJ-1/revise", json={"decisions": "Make frob on by default."}
+        )
+        assert r.status_code == 202, r.text
+        await asyncio.wait_for(runs.wait(run_id), 120)
+        d = (await client.get(f"/api/runs/{run_id}/tasks/PROJ-1")).json()
+        spent = await client.post(f"/api/runs/{run_id}/tasks/PROJ-1/revise", json={"decisions": "Again."})
+    assert blank.status_code == 400 and "what the worker should change" in blank.json()["detail"]
+    assert d["state"] == "AWAITING_APPROVAL" and d["spec_revision"] == 1
+    assert d["decisions"] == "Make frob on by default." and "on by default." in d["review"]["markdown"]
+    assert d["actions"] == ["ask", "approve"]  # the one revision is used
+    assert "Make frob on by default." in fakes.CALLS["worker"][-1].prompt
+    assert spent.status_code == 409 and "used all 1 specification revisions" in spent.json()["detail"]
+    assert _states(store, run_id) == {"PROJ-1": "AWAITING_APPROVAL"}  # a refused revision changes nothing
+    assert store.get_run(run_id).status == "paused"
 
 
 def test_findings_are_read_only_from_the_run_directory(tmp_path: Path) -> None:

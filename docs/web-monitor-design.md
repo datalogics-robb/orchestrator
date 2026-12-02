@@ -404,8 +404,8 @@ The rest of W2 followed on 2026-09-29: `POST /api/runs/{id}/cancel` and `/resume
 - **Which actions a run offers** is one pure rule (`status.run_actions`), shown in `GET /api/runs`
   as `actions`: cancel for a queued or running run this daemon drives; resume for an interrupted or
   cancelled run with a task that would move; retry-failed and retry-blocked while such tasks exist.
-  A paused run's approval waits for W3. The manager still checks each request itself, since the
-  page can be stale.
+  A paused run offers none of these: its approval is given per task (W3). The manager still checks
+  each request itself, since the page can be stale.
 - **Resume re-reads Jira** like `orchestrator resume`, so an epic's new children join, and it
   refuses a key another active run is working on.
 
@@ -446,6 +446,35 @@ Both control requests are operator-only and audited (`operator_question`, `opera
 through the redactor as usual. The findings report is served only from inside its run's
 directory. The page renders Markdown with a small DOM builder, so agent text never becomes HTML.
 A CLI equivalent of the two actions does not exist yet.
+
+W3 was implemented on 2026-11-24: **the Approvals tab.**
+
+- **The list** is `GET /api/approvals` (`status.approval_views`): every task in
+  `AWAITING_APPROVAL` or `RED_REVIEW` among the recent runs, longest wait first, with what it
+  waits for and the actions offered now. The tab's name carries the count.
+- **Reviewing happens in the task drawer**, not in a second view. `GET …/tasks/{key}` gained
+  `review` (the name and Markdown of `spec.md` or `red.md`, read from the task's run directory
+  by a fixed state-to-file mapping, never by a path from the request), `decisions`, and
+  `spec_revision`. For a paused task the drawer's message box swaps Instruct and retry for
+  **Approve** and **Send back**; its text is the decisions.
+- **`POST …/approve` and `…/revise`** take `{decisions}` and call `feature.approve` and
+  `feature.revise`, exactly as `resume --approve` and `--revise` do, then resume the run
+  (`RunManager.resume(decide=…)`). The decision is applied to the loaded task first and saved
+  only after the daemon has claimed the run, so a refused request (not paused, no revision left,
+  a run another process drives) changes nothing. Both are audited as `approve` and `revise` with
+  the client address.
+- **Which task offers what** is still `status.task_actions`: approve for any paused task, revise
+  while it has a revision left (`workflows.feature.spec_revisions` for a specification; the
+  failing tests have no limit), neither while the run is queued or running.
+- **Any paused run can be answered**, including one `orchestrator run` started: nothing drives a
+  paused run, so the daemon claims it as it does for a resume.
+- **A task that waits behind a paused one stays queued.** `run_all` used to leave only the direct
+  dependents of a paused task queued and block theirs; a dependent now stays queued whenever its
+  dependency has not ended.
+
+Not verified in a browser against a live daemon: the tab and the drawer controls were tested
+through the API with fake agents, and `approval_views` and `task_detail` against a copy of a real
+`state.db`.
 
 Open from the W2 exit criterion: a real (not fake) run started from the browser and cancelled
 mid-agent, checking that no agent processes are left behind.

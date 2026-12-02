@@ -279,6 +279,7 @@ details.report summary { cursor: pointer; color: var(--muted); }
 .message .who { font-size: 12px; color: var(--muted); margin-bottom: 2px; }
 .answering { color: var(--running); font-style: italic; }
 .talk { border-top: 1px solid var(--line); padding: 12px 20px 16px; display: flex; flex-direction: column; gap: 8px; }
+.talk[hidden] { display: none; }
 .talk textarea {
   width: 100%;
   resize: vertical;
@@ -292,5 +293,8 @@ details.report summary { cursor: pointer; color: var(--muted); }
 .talk .hint, .talk .result { margin: 0; font-size: 12.5px; }
 .talk .hint { color: var(--muted); }
 td.tasks button.link.task { padding: 0 10px 0 0; white-space: nowrap; }
+table.approvals .summary-text, table.approvals .what { padding-left: 8px; }
+table.approvals .summary-text { color: var(--muted); }
+.headline.AWAITING_APPROVAL, .headline.RED_REVIEW { background: var(--attention-bg); color: var(--attention); }
 td.tasks button.link.task.blocked { color: var(--warn); }
 td.tasks button.link.task.failed { color: var(--bad); }

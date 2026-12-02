@@ -13,7 +13,7 @@ from typing import Literal
 from pydantic import BaseModel
 
 from orchestrator.config.schema import Config
-from orchestrator.pipeline.task import TaskState
+from orchestrator.pipeline.task import PAUSED, TaskState
 from orchestrator.state.store import AgentRow, RunRow, RunStatus, Store, effective_status
 
 AgentStatus = Literal[
@@ -213,6 +213,7 @@ def run_actions(status: RunStatus, tasks: dict[str, TaskState], driven_here: boo
 
     A queued or running run can be cancelled only by the daemon driving it; one that nothing drives
     can be resumed while a task would move, and retried while it holds FAILED or BLOCKED tasks.
+    A task waiting for approval is answered per task (`task_actions`), not per run.
     """
     if status in ("queued", "running"):
         return ["cancel"] if driven_here else []
@@ -282,10 +283,25 @@ def run_views(
     return out
 
 
-TaskAction = Literal["ask", "instruct"]
+TaskAction = Literal["ask", "instruct", "approve", "revise"]
 
 FINDINGS_MAX_BYTES = 512 * 1024
-"""A findings report larger than this is cut short in the task view."""
+"""A findings report, or a document under review, larger than this is cut short in the task view."""
+
+REVIEWED: dict[str, tuple[str, str]] = {
+    "AWAITING_APPROVAL": ("specification", "spec.md"),
+    "RED_REVIEW": ("failing tests", "red.md"),
+}
+"""Per paused state: what the person approves, and the file in the task's run directory that holds it."""
+assert set(REVIEWED) == PAUSED
+
+
+class ReviewDocument(BaseModel):
+    what: str
+    """What is waiting for approval: `specification` or `failing tests`."""
+    name: str
+    markdown: str | None
+    """The document, from the run directory; None when the file is missing."""
 
 
 class Message(BaseModel):
@@ -328,6 +344,11 @@ class TaskDetail(BaseModel):
     conversation: list[Message]
     answering: bool
     """The worker is answering the operator's latest question."""
+    review: ReviewDocument | None
+    """What a paused task waits for a person to approve; None when the task is not paused."""
+    decisions: str
+    """The approver's answers and instructions so far, verbatim."""
+    spec_revision: int
     actions: list[TaskAction]
 
 
@@ -356,13 +377,27 @@ def headline(task: TaskState, dry_run: bool) -> str:
             f"The orchestrator hit an error in {task.stopped_at}: {reason}. This is an infrastructure problem, "
             "not the work item; retry the task from the Runs tab once it is fixed."
         )
-    if task.paused:
-        return f"Waiting for a person to approve or revise ({task.state})."
+    if task.state == "AWAITING_APPROVAL":
+        return (
+            "The specification is written and waits for a person. Approve it and the worker writes the failing "
+            "tests; send it back and the worker rewrites it."
+        )
+    if task.state == "RED_REVIEW":
+        return (
+            "The failing tests are committed and wait for a person. Approve them and the implementation starts; "
+            "send them back and the worker rewrites them."
+        )
     return f"In progress: {task.state}."
 
 
-def task_actions(task: TaskState, run_status: RunStatus, worktree_exists: bool) -> list[TaskAction]:
-    """What the operator can say to a task's worker: nothing while its run is queued or running."""
+def task_actions(
+    task: TaskState, run_status: RunStatus, worktree_exists: bool, spec_revisions: int
+) -> list[TaskAction]:
+    """What the operator can do to a task from the page: nothing while its run is queued or running.
+
+    A paused task can be approved, and sent back while it has a revision left: a specification is
+    rewritten at most `spec_revisions` times, the failing tests as often as asked.
+    """
     if run_status in ("queued", "running"):
         return []
     actions: list[TaskAction] = []
@@ -370,11 +405,22 @@ def task_actions(task: TaskState, run_status: RunStatus, worktree_exists: bool) 
         actions.append("ask")
     if task.state == "BLOCKED" and task.workflow == "bugfix":
         actions.append("instruct")
+    if task.paused:
+        actions.append("approve")
+        if task.state == "RED_REVIEW" or task.spec_revision < spec_revisions:
+            actions.append("revise")
     return actions
 
 
+def _review_document(task: TaskState, run_dir: Path) -> ReviewDocument | None:
+    if not task.paused:
+        return None
+    what, name = REVIEWED[task.state]
+    return ReviewDocument(what=what, name=name, markdown=_findings(str(run_dir / task.key / name), run_dir))
+
+
 def _findings(path: str | None, run_dir: Path) -> str | None:
-    """The findings report, read only from inside its run's directory."""
+    """A report the orchestrator wrote, read only from inside its run's directory."""
     if not path:
         return None
     try:
@@ -433,5 +479,62 @@ def task_detail(
         answering=bool(
             latest and latest.ended is None and latest.label.startswith("ask-") and run_status == "running"
         ),
-        actions=task_actions(task, run_status, worktree_exists),
+        review=_review_document(task, cfg.runs_dir / run_id),
+        decisions=task.decisions,
+        spec_revision=task.spec_revision,
+        actions=task_actions(task, run_status, worktree_exists, cfg.workflows.feature.spec_revisions),
     )
+
+
+class ApprovalView(BaseModel):
+    run_id: str
+    run_status: RunStatus
+    dry_run: bool
+    key: str
+    summary: str
+    issue_url: str
+    state: str
+    what: str
+    """What is waiting for approval: `specification` or `failing tests`."""
+    spec_revision: int
+    waiting_since: str
+    actions: list[TaskAction]
+    """`approve` and `revise` as far as they are offered now; empty while the run is busy."""
+
+
+class ApprovalsResponse(BaseModel):
+    generated_at: str
+    approvals: list[ApprovalView]
+
+
+def approval_views(
+    store: Store, cfg: Config, now: datetime | None = None, scan: int = 50
+) -> list[ApprovalView]:
+    """Every task waiting for a person, longest wait first. `scan` bounds how many recent runs are read."""
+    now = now or datetime.now(UTC)
+    browse = cfg.tracker.base_url.rstrip("/") + "/browse/"
+    out: list[ApprovalView] = []
+    for run in store.list_runs(scan):
+        tasks = store.load_tasks(run.run_id)
+        waiting = [t for t in tasks.values() if t.paused]
+        if not waiting:
+            continue
+        run_status = effective_status(run, any_paused=True, now=now)
+        for task in waiting:
+            offered = task_actions(task, run_status, False, cfg.workflows.feature.spec_revisions)
+            out.append(
+                ApprovalView(
+                    run_id=run.run_id,
+                    run_status=run_status,
+                    dry_run=run.dry_run,
+                    key=task.key,
+                    summary=task.summary,
+                    issue_url=browse + task.key,
+                    state=task.state,
+                    what=REVIEWED[task.state][0],
+                    spec_revision=task.spec_revision,
+                    waiting_since=task.updated,
+                    actions=[a for a in offered if a in ("approve", "revise")],
+                )
+            )
+    return sorted(out, key=lambda a: (a.waiting_since, a.run_id, a.key))

@@ -25,7 +25,7 @@
   <nav class="tabs" role="tablist">
     <button role="tab" class="tab" id="tab-agents" aria-selected="true" aria-controls="panel-agents">Agents</button>
     <button role="tab" class="tab" id="tab-runs" aria-selected="false" aria-controls="panel-runs">Runs</button>
-    <button role="tab" class="tab" disabled title="Coming in a later milestone">Approvals</button>
+    <button role="tab" class="tab" id="tab-approvals" aria-selected="false" aria-controls="panel-approvals">Approvals</button>
     <button role="tab" class="tab" disabled title="Coming in a later milestone">Audit</button>
     <button role="tab" class="tab" disabled title="Coming in a later milestone">Config</button>
   </nav>
@@ -99,6 +99,24 @@
         <p class="empty" id="runs-empty" hidden>No runs yet.</p>
       </div>
     </section>
+
+    <section id="panel-approvals" role="tabpanel" aria-labelledby="tab-approvals" hidden>
+      <div class="table-wrap">
+        <table class="agents approvals">
+          <thead>
+            <tr>
+              <th>Run</th>
+              <th>Issue</th>
+              <th>Waiting for approval of</th>
+              <th>Since</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody id="approvals"></tbody>
+        </table>
+        <p class="empty" id="approvals-empty" hidden>Nothing is waiting for approval.</p>
+      </div>
+    </section>
   </main>
 
   <aside class="drawer" id="detail" role="dialog" aria-labelledby="detail-title" hidden>
@@ -109,12 +127,14 @@
     <div class="drawer-body" id="detail-body"></div>
     <form class="talk" id="talk" autocomplete="off" hidden>
       <label class="field">
-        <span>Message to the worker</span>
-        <textarea id="talk-text" rows="4" placeholder="Ask why it stopped, or tell it what to do instead"></textarea>
+        <span id="talk-label">Message to the worker</span>
+        <textarea id="talk-text" rows="4"></textarea>
       </label>
       <div class="actions">
         <button type="button" class="action" id="ask">Ask</button>
         <button type="button" class="primary" id="instruct">Instruct and retry</button>
+        <button type="button" class="action" id="revise" hidden>Send back</button>
+        <button type="button" class="primary" id="approve" hidden>Approve</button>
       </div>
       <p class="hint" id="talk-hint"></p>
       <p class="result" id="talk-result" role="status" hidden></p>

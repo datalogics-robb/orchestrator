@@ -121,7 +121,8 @@ adds a specification phase and red/green test discipline:
    the Jira issue and saved as `spec.md` in the task directory.
 2. **Approve or revise.** `resume --approve KEY` continues; `--decisions FILE` attaches your
    answers and binding instructions, which the worker, the reviewer, and the PR all see.
-   `resume --revise KEY --decisions FILE` makes the worker rewrite the specification.
+   `resume --revise KEY --decisions FILE` makes the worker rewrite the specification. Both can
+   also be done from the web page's Approvals tab (see below).
 3. **Red.** The worker writes the tests and only the interface stubs they need. The
    orchestrator builds, runs them, and requires them to fail as assertions (not build errors or
    resource problems, see `red_reject_patterns`), then commits them as the red commit. With
@@ -192,6 +193,17 @@ message box for talking to the task's worker:
   the usual build, tests, review, and PR follow.
 
 Questions and instructions are kept with the task and recorded in the run's audit log.
+
+The **Approvals** tab lists every feature task that waits for a person, longest wait first, and
+shows their number in the tab's name. **Review** opens the task's panel with the specification
+(`spec.md`) or the failing tests (`red.md`) rendered, and the message box then offers:
+
+- **Approve** accepts it and resumes the run, as `resume --approve` does. Anything written in
+  the box is attached as your decisions, which the worker, the reviewer, and the PR all see.
+- **Send back** makes the worker rewrite it to what you wrote, as `resume --revise` does. It
+  needs text, and a specification can be sent back `workflows.feature.spec_revisions` times.
+
+This works for any paused run, whether the page or `orchestrator run` started it.
 
 **Shut down**, in the page header, stops the daemon just as `serve --stop` or SIGTERM does,
 after a confirmation that says how many runs it will interrupt. Stopping the daemon, by any of

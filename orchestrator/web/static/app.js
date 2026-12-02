@@ -1,8 +1,10 @@
-// Agents and Runs tabs: polls /api/agents, /api/runs, and /api/health every 5 s while the page is
-// visible. The Runs tab submits issues with POST /api/runs and cancels, resumes, and retries runs
-// with POST /api/runs/{id}/cancel and /resume. A task's Details drawer explains where it stands
-// and why it stopped, and lets the operator ask its worker a question or send it back with an
-// instruction. Text from Jira and agents is inserted with textContent only.
+// Agents, Runs, and Approvals tabs: polls /api/agents, /api/runs, /api/approvals, and /api/health
+// every 5 s while the page is visible. The Runs tab submits issues with POST /api/runs and cancels,
+// resumes, and retries runs with POST /api/runs/{id}/cancel and /resume. The Approvals tab lists
+// the tasks waiting for a person. A task's Details drawer explains where it stands and why it
+// stopped, and lets the operator ask its worker a question, send a blocked task back with an
+// instruction, or approve or send back a specification or failing tests. Text from Jira and agents
+// is inserted with textContent only.
 "use strict";
 
 const REFRESH_MS = 5000;
@@ -51,7 +53,8 @@ function cells(a) {
   if (a.pr_url) issue.append(el("a", { class: "pr", href: a.pr_url, target: "_blank", rel: "noopener" }, "PR"));
   if (a.role === "worker") {
     const why = a.status === "blocked" || a.status === "failed";
-    const details = el("button", { type: "button", class: "link", title: `What happened to ${a.key}` }, why ? "why?" : "details");
+    const text = why ? "why?" : a.status === "needs approval" ? "review" : "details";
+    const details = el("button", { type: "button", class: "link", title: `What happened to ${a.key}` }, text);
     details.addEventListener("click", () => openDetail(a.run_id, a.key));
     issue.append(details);
   }
@@ -246,6 +249,34 @@ function renderRuns(data) {
   $("runs-empty").hidden = data.runs.length > 0;
 }
 
+function renderApprovals(data) {
+  $("approvals").replaceChildren(
+    ...data.approvals.map((a) => {
+      const tr = el("tr");
+      const issue = el("td");
+      issue.append(el("a", { href: a.issue_url, target: "_blank", rel: "noopener" }, a.key), el("span", { class: "summary-text" }, a.summary));
+      const what = el("td");
+      what.append(chip("needs approval"), el("span", { class: "what" },
+        a.what + (a.state === "AWAITING_APPROVAL" && a.spec_revision ? ` (revision ${a.spec_revision})` : "")));
+      const actions = el("td");
+      const review = el("button", { type: "button", class: "action" }, a.actions.length ? "Review" : "View");
+      review.title = a.actions.length ? `Read it, then approve it or send it back` : "The run is busy; it can be answered once it stops";
+      review.addEventListener("click", () => openDetail(a.run_id, a.key));
+      actions.append(review);
+      tr.append(
+        el("td", { class: "run", title: a.run_id + (a.dry_run ? " (dry run)" : "") }, shortRun(a.run_id) + (a.dry_run ? " ·dry" : "")),
+        issue,
+        what,
+        el("td", { title: a.waiting_since }, new Date(a.waiting_since).toLocaleString()),
+        actions,
+      );
+      return tr;
+    })
+  );
+  $("approvals-empty").hidden = data.approvals.length > 0;
+  $("tab-approvals").textContent = data.approvals.length ? `Approvals (${data.approvals.length})` : "Approvals";
+}
+
 function showResult(text, ok) {
   const result = $("submit-result");
   result.textContent = text;
@@ -285,7 +316,8 @@ async function submitRun(event) {
 }
 
 // --- task detail drawer ------------------------------------------------------------------
-// GET /api/runs/{id}/tasks/{key} while the drawer is open; POST .../ask and .../instruct.
+// GET /api/runs/{id}/tasks/{key} while the drawer is open; POST .../ask, .../instruct, .../approve,
+// and .../revise.
 
 let openTask = null; // {run_id, key}
 let lastDetail = "";
@@ -398,6 +430,14 @@ function renderDetail(d) {
   if (d.confluence_url) meta.append(link(d.confluence_url, "Confluence report"));
   parts.push(meta, el("p", { class: `headline ${d.state}` }, d.headline));
 
+  if (d.review) {
+    const doc = d.review.markdown
+      ? markdown(d.review.markdown)
+      : el("p", { class: "result bad" }, `${d.review.name} is missing from the run directory.`);
+    parts.push(section(`Waiting for approval: ${d.review.what}`, doc));
+  }
+  if (d.decisions) parts.push(section("Decisions so far", markdown(d.decisions)));
+
   if (d.questions.length) {
     const ul = el("ul");
     for (const q of d.questions) ul.append(el("li", {}, q));
@@ -441,20 +481,39 @@ function renderDetail(d) {
   body.replaceChildren(...parts);
   body.scrollTop = scroll;
 
-  const canAsk = d.actions.includes("ask");
-  const canInstruct = d.actions.includes("instruct");
-  $("talk").hidden = !(canAsk || canInstruct || d.answering || d.run_status === "running");
-  $("ask").disabled = !canAsk;
-  $("instruct").disabled = !canInstruct;
-  $("talk-text").disabled = !(canAsk || canInstruct);
-  let hint;
+  const can = (name) => d.actions.includes(name);
+  const any = d.actions.length > 0;
+  const paused = d.review !== null;
+  $("talk").hidden = !(any || paused || d.answering || d.run_status === "running" || d.state === "BLOCKED");
+  // a paused task is approved or sent back; any other is instructed, and only when that applies
+  $("approve").hidden = $("revise").hidden = !paused;
+  $("instruct").hidden = paused;
+  $("ask").disabled = !can("ask");
+  $("instruct").disabled = !can("instruct");
+  $("approve").disabled = !can("approve");
+  $("revise").disabled = !can("revise");
+  $("talk-text").disabled = !any;
+  $("talk-label").textContent = paused ? "Question for the worker, or your decisions" : "Message to the worker";
+  $("talk-text").placeholder = paused
+    ? "Answers to its questions and anything it must follow. Optional when approving; required when sending back."
+    : "Ask why it stopped, or tell it what to do instead";
+  const busy = d.run_status === "queued" || d.run_status === "running";
+  let hint = "";
   if (d.answering) hint = "The worker is answering your question; you can write again when it has.";
-  else if (!canAsk && !canInstruct) hint = "The run is busy; you can write to the worker once it stops.";
+  else if (busy) hint = "The run is busy; you can write to the worker once it stops.";
   else {
-    hint = canAsk ? "Ask: the worker answers from its own session, read-only; the task does not change. " : "";
-    if (canInstruct) {
+    if (can("ask")) hint += "Ask: the worker answers from its own session, read-only; the task does not change. ";
+    if (can("instruct")) {
       hint += "Instruct and retry: reopens this task where it stopped and resumes the worker with your instruction; " +
         "if it then completes, the usual build, tests, review, and pull request follow.";
+    } else if (d.state === "BLOCKED") {
+      hint += "Instruct and retry applies to bugfix tasks only; retry a blocked feature task with Retry blocked on the Runs tab.";
+    }
+    if (can("approve")) {
+      hint += `Approve: accepts the ${d.review.what}, with what you wrote as binding decisions, and the run continues. `;
+      hint += can("revise")
+        ? `Send back: the worker rewrites the ${d.review.what} to what you wrote.`
+        : "Send back is not offered: every specification revision has been used.";
     }
   }
   $("talk-hint").textContent = hint;
@@ -501,31 +560,55 @@ function showTalkResult(text, ok) {
   result.hidden = false;
 }
 
+// What each drawer button sends, what it needs written first, and what it says when it worked.
+const TALK = {
+  ask: {
+    body: (text) => ({ question: text }),
+    empty: "Write a question first.",
+    done: () => "Asked. The answer appears in the conversation when the worker replies.",
+  },
+  instruct: {
+    body: (text) => ({ instruction: text }),
+    empty: "Write the instruction first.",
+    confirm: (d) => `Send ${d.key} back to the worker?`,
+    done: (d) => `Run ${d.run_id} queued: ${d.key} goes back to the worker with your instruction.`,
+  },
+  approve: {
+    body: (text) => ({ decisions: text }),
+    confirm: (d) => `Approve the ${d.review.what} of ${d.key}?`,
+    done: (d) => `Run ${d.run_id} queued: ${d.key} continues with the ${d.review.what} approved.`,
+  },
+  revise: {
+    body: (text) => ({ decisions: text }),
+    empty: "Write what the worker should change first.",
+    done: (d) => `Run ${d.run_id} queued: the worker rewrites the ${d.review.what} of ${d.key}.`,
+  },
+};
+
 async function talk(kind) {
   if (!openTask || !openTask.data) return;
   const d = openTask.data;
+  const action = TALK[kind];
   const text = $("talk-text").value.trim();
-  if (!text) {
-    showTalkResult(kind === "ask" ? "Write a question first." : "Write the instruction first.", false);
+  if (!text && action.empty) {
+    showTalkResult(action.empty, false);
     return;
   }
-  if (kind === "instruct" && !d.dry_run &&
-      !confirm(`Send ${d.key} back to the worker? Run ${d.run_id} is not a dry run: if the worker completes ` +
+  if (action.confirm && !d.dry_run &&
+      !confirm(`${action.confirm(d)} Run ${d.run_id} is not a dry run: if the worker completes ` +
                "the task, the orchestrator pushes a branch, opens a draft PR, and writes to Jira.")) return;
-  const buttons = [$("ask"), $("instruct")];
+  const buttons = [$("ask"), $("instruct"), $("approve"), $("revise")];
   buttons.forEach((b) => { b.disabled = true; });
   try {
     const r = await fetch(`/api/runs/${encodeURIComponent(d.run_id)}/tasks/${encodeURIComponent(d.key)}/${kind}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(kind === "ask" ? { question: text } : { instruction: text }),
+      body: JSON.stringify(action.body(text)),
     });
     const body = await r.json().catch(() => ({}));
     if (r.ok) {
       $("talk-text").value = "";
-      showTalkResult(kind === "ask"
-        ? "Asked. The answer appears in the conversation when the worker replies."
-        : `Run ${d.run_id} queued: ${d.key} goes back to the worker with your instruction.`, true);
+      showTalkResult(action.done(d), true);
     } else {
       showTalkResult(typeof body.detail === "string" ? body.detail : `HTTP ${r.status}`, false);
     }
@@ -591,14 +674,18 @@ function markStale() {
 async function refresh() {
   if (document.hidden || stopped) return;
   try {
-    const [agents, runs, health] = await Promise.all([
+    const [agents, runs, approvals, health] = await Promise.all([
       fetch("/api/agents", { cache: "no-store" }),
       fetch("/api/runs", { cache: "no-store" }),
+      fetch("/api/approvals", { cache: "no-store" }),
       fetch("/api/health", { cache: "no-store" }),
     ]);
-    if (!agents.ok || !runs.ok || !health.ok) throw new Error(`HTTP ${agents.status}/${runs.status}/${health.status}`);
+    if (!agents.ok || !runs.ok || !approvals.ok || !health.ok) {
+      throw new Error(`HTTP ${agents.status}/${runs.status}/${approvals.status}/${health.status}`);
+    }
     renderAgents(await agents.json());
     renderRuns(await runs.json());
+    renderApprovals(await approvals.json());
     renderHealth(await health.json());
     await refreshDetail();
     failures = 0;
@@ -616,6 +703,8 @@ $("shutdown").addEventListener("click", shutdown);
 $("detail-close").addEventListener("click", closeDetail);
 $("ask").addEventListener("click", () => talk("ask"));
 $("instruct").addEventListener("click", () => talk("instruct"));
+$("approve").addEventListener("click", () => talk("approve"));
+$("revise").addEventListener("click", () => talk("revise"));
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && openTask) closeDetail(); });
 $("dry-run").addEventListener("change", () => {
   $("dry-hint").hidden = !$("dry-run").checked;

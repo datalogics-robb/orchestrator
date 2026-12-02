@@ -34,9 +34,11 @@ from orchestrator.state.store import Store, this_process
 from orchestrator.web.runs import ControlError, RunManager
 from orchestrator.web.status import (
     AgentsResponse,
+    ApprovalsResponse,
     DaemonInfo,
     RunsResponse,
     agent_rows,
+    approval_views,
     run_views,
     task_detail,
 )
@@ -104,6 +106,17 @@ class InstructRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     instruction: str = Field(min_length=1, max_length=20_000)
+
+
+class DecisionRequest(BaseModel):
+    """`POST /api/runs/{run_id}/tasks/{key}/approve` and `.../revise`: the answer to a paused feature task.
+
+    `decisions` is the approver's answers and binding instructions; a revision requires them.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    decisions: str = Field("", max_length=50_000)
 
 
 def host_name(header: str) -> str:
@@ -261,6 +274,30 @@ def create_app(
     async def instruct_task(run_id: str, key: str, body: InstructRequest, request: Request) -> JSONResponse:
         try:
             resumed = await runs.instruct(run_id, key, body.instruction, client=client_of(request))
+        except ControlError as e:
+            return refused(e)
+        return JSONResponse(redactor.redact_obj({**vars(resumed), "status": "queued"}), status_code=202)
+
+    @app.get("/api/approvals")
+    def get_approvals() -> JSONResponse:
+        body = ApprovalsResponse(
+            generated_at=datetime.now(UTC).isoformat(timespec="seconds"),
+            approvals=approval_views(store, cfg),
+        )
+        return redacted(body.model_dump())
+
+    @app.post("/api/runs/{run_id}/tasks/{key}/approve")
+    async def approve_task(run_id: str, key: str, body: DecisionRequest, request: Request) -> JSONResponse:
+        try:
+            resumed = await runs.approve(run_id, key, body.decisions, client=client_of(request))
+        except ControlError as e:
+            return refused(e)
+        return JSONResponse(redactor.redact_obj({**vars(resumed), "status": "queued"}), status_code=202)
+
+    @app.post("/api/runs/{run_id}/tasks/{key}/revise")
+    async def revise_task(run_id: str, key: str, body: DecisionRequest, request: Request) -> JSONResponse:
+        try:
+            resumed = await runs.revise(run_id, key, body.decisions, client=client_of(request))
         except ControlError as e:
             return refused(e)
         return JSONResponse(redactor.redact_obj({**vars(resumed), "status": "queued"}), status_code=202)

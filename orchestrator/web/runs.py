@@ -10,7 +10,8 @@ ones are left `interrupted`, which `web.resume_on_start` picks up again.
 The operator can also talk to a task's worker. A question (`ask`) holds the run like a resume does,
 so nothing else drives it meanwhile, runs the worker read-only, and hands the run back in the status
 it had. An instruction (`instruct`) reopens one BLOCKED task with the operator's text and resumes the
-run.
+run. An approval or a revision (`approve`, `revise`) moves one paused feature task on with the
+operator's decisions and resumes the run.
 """
 
 from __future__ import annotations
@@ -22,10 +23,11 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 from orchestrator.config.schema import Config
 from orchestrator.intake.base import KEY_PATTERN, ExplicitKeys, TaskSpec
-from orchestrator.pipeline import operator
+from orchestrator.pipeline import feature, operator
 from orchestrator.pipeline.runtime import Runtime, build_runtime
 from orchestrator.pipeline.scheduler import new_task, reopen_for_retry, reopen_with_instruction, run_all
 from orchestrator.pipeline.task import TaskState, Workflow
@@ -43,6 +45,9 @@ ACTIVE_RUNS: frozenset[RunStatus] = frozenset({"queued", "running", "paused"})
 
 LoginProbe = Callable[[], Awaitable[list[str]]]
 """Probes the agents' logins; returns the failures, empty when every login answered."""
+
+Decision = Literal["approve", "revise"]
+"""What a person says to a paused feature task: accept what it wrote, or send it back."""
 
 
 class ControlError(Exception):
@@ -88,6 +93,22 @@ def _check_instructable(run_id: str, tasks: dict[str, TaskState], key: str) -> N
         raise ControlError(
             f"{key} is a {task.workflow} task; send it back with an approval or revision instead", 409
         )
+
+
+def _decide(
+    cfg: Config, run_id: str, tasks: dict[str, TaskState], key: str, action: Decision, decisions: str
+) -> None:
+    """Move a paused task on in memory, as `resume --approve` and `--revise` do; refused when it is not waiting."""
+    task = tasks.get(key)
+    if task is None:
+        raise ControlError(f"run {run_id} has no task {key}", 404)
+    try:
+        if action == "approve":
+            feature.approve(task, decisions)
+        else:
+            feature.revise(task, decisions, cfg.workflows.feature.spec_revisions)
+    except ValueError as e:
+        raise ControlError(str(e), 409) from e
 
 
 class RunManager:
@@ -208,11 +229,13 @@ class RunManager:
         retry_failed: bool = False,
         retry_blocked: bool = False,
         instruct: tuple[str, str] | None = None,
+        decide: tuple[str, Decision, str] | None = None,
         client: str,
     ) -> Submitted:
         """Queue a run nothing is driving, from its checkpoints; retried FAILED or BLOCKED tasks are reopened.
 
         `instruct` is (key, instruction): that BLOCKED task is reopened with the operator's instruction.
+        `decide` is (key, approve or revise, decisions): that paused task moves on with them.
         """
         async with self._submitting:
             row = self.store.get_run(run_id)
@@ -223,6 +246,9 @@ class RunManager:
             existing = self.store.load_tasks(run_id)
             if instruct:
                 _check_instructable(run_id, existing, instruct[0])
+            if decide:
+                # checked and applied to the loaded copy here; saved below, once the run is this daemon's
+                _decide(self.cfg, run_id, existing, *decide)
             retried = {"FAILED"} if retry_failed else set()
             retried |= {"BLOCKED"} if retry_blocked else set()
             if not (instruct or resumable(existing) or any(t.state in retried for t in existing.values())):
@@ -257,6 +283,10 @@ class RunManager:
                 rt.store.save_task(run_id, existing[key])
                 rt.audit.record("instructed", key, client=client, state=existing[key].state, chars=len(text))
                 reopened.append(key)
+            if decide:
+                key, action, text = decide
+                rt.store.save_task(run_id, existing[key])
+                rt.audit.record(action, key, client=client, decisions=text, state=existing[key].state)
             rt.audit.record("resumed", client=client, reopened=reopened, dry_run=row.dry_run)
             self.log(
                 f"run {run_id} queued to resume" + (f", retrying {' '.join(reopened)}" if reopened else "")
@@ -269,6 +299,16 @@ class RunManager:
         if not instruction.strip():
             raise ControlError("write the instruction for the worker first")
         return await self.resume(run_id, instruct=(key, instruction.strip()), client=client)
+
+    async def approve(self, run_id: str, key: str, decisions: str, *, client: str) -> Submitted:
+        """Accept a paused task's specification or failing tests, with any decisions, and queue its run."""
+        return await self.resume(run_id, decide=(key, "approve", decisions.strip()), client=client)
+
+    async def revise(self, run_id: str, key: str, decisions: str, *, client: str) -> Submitted:
+        """Send a paused task's specification or failing tests back to be rewritten, and queue its run."""
+        if not decisions.strip():
+            raise ControlError("write what the worker should change before sending it back")
+        return await self.resume(run_id, decide=(key, "revise", decisions.strip()), client=client)
 
     async def ask(self, run_id: str, key: str, question: str, *, client: str) -> None:
         """Ask a task's worker a question; it answers in the background, into the task's conversation.

@@ -275,6 +275,7 @@ def test_page_and_assets_are_served(config_dict: dict, tmp_path: Path) -> None:
     client = _client(config_dict, tmp_path)
     page = client.get("/")
     assert page.status_code == 200 and "Agents" in page.text and page.headers["cache-control"] == "no-store"
+    assert 'id="tab-approvals"' in page.text and 'id="approve"' in page.text
     assert client.get("/static/app.js").status_code == 200
 
 
@@ -474,7 +475,7 @@ def _states(store: Store, run_id: str) -> dict[str, str]:
         ("interrupted", ["WORKING", "DONE"], False, ["resume"]),
         ("cancelled", ["QUEUED"], False, ["resume"]),
         ("finished", ["DONE", "FAILED", "BLOCKED"], False, ["retry-failed", "retry-blocked"]),
-        ("paused", ["AWAITING_APPROVAL"], False, []),  # approvals are a later milestone
+        ("paused", ["AWAITING_APPROVAL"], False, []),  # an approval is given per task, not per run
         ("interrupted", ["DONE"], False, []),
     ],
 )
