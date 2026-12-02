@@ -476,6 +476,13 @@ Not verified in a browser against a live daemon: the tab and the drawer controls
 through the API with fake agents, and `approval_views` and `task_detail` against a copy of a real
 `state.db`.
 
+The Slack bot (`orchestrator slack`, 2026-12-02) reuses `RunManager`: it
+holds one per routed project config and passes the Slack user as the `client` of every control
+call. `RunManager` gained an optional `RunListener`, told of each task's progress, each answer
+from a worker, and each run's end; the bot posts these to the request's thread. The daemon's
+pidfile, stopfile, and log helpers take a `DaemonFiles` (a state directory and a name) as well as
+a config, so the bot reuses `--detach` and `--stop` with `slack.pid` and `slack.stop`.
+
 Open from the W2 exit criterion: a real (not fake) run started from the browser and cancelled
 mid-agent, checking that no agent processes are left behind.
 

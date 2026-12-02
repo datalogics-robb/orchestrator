@@ -14,7 +14,7 @@ from typing import Any
 import yaml
 from pydantic import ValidationError
 
-from orchestrator.config.schema import AuthRef, Config
+from orchestrator.config.schema import AuthRef, BotConfig, Config
 
 # Shapes of tokens that must never appear anywhere in a config file.
 _TOKEN_SHAPES = [
@@ -24,6 +24,8 @@ _TOKEN_SHAPES = [
     re.compile(r"\bsk-ant-[A-Za-z0-9_\-]{20,}"),
     re.compile(r"\bsk-[A-Za-z0-9]{32,}"),
     re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}"),
+    re.compile(r"\bxox[abpe]-[A-Za-z0-9\-]{10,}"),
+    re.compile(r"\bxapp-[A-Za-z0-9\-]{10,}"),
 ]
 
 
@@ -70,22 +72,46 @@ def load_raw(path: Path) -> dict[str, Any]:
     return raw
 
 
-def load_config(path: Path) -> Config:
-    raw = load_raw(path)
+def _refuse_secrets(path: Path, raw: dict[str, Any]) -> None:
     hits = scan_for_secrets(raw)
     if hits:
         raise SecretError(
             f"{path}: values that look like credentials at {', '.join(hits)}; "
             "reference secrets with token_env or netrc_machine instead"
         )
+
+
+def _invalid(path: Path, e: ValidationError) -> ConfigError:
+    lines = [f"{path}: invalid configuration"]
+    for err in e.errors():
+        loc = ".".join(str(p) for p in err["loc"])
+        lines.append(f"  {loc}: {err['msg']}")
+    return ConfigError("\n".join(lines))
+
+
+def load_config(path: Path) -> Config:
+    raw = load_raw(path)
+    _refuse_secrets(path, raw)
     try:
         return Config.model_validate(raw)
     except ValidationError as e:
-        lines = [f"{path}: invalid configuration"]
-        for err in e.errors():
-            loc = ".".join(str(p) for p in err["loc"])
-            lines.append(f"  {loc}: {err['msg']}")
-        raise ConfigError("\n".join(lines)) from e
+        raise _invalid(path, e) from e
+
+
+def load_bot_config(path: Path) -> BotConfig:
+    """The Slack bot's config; its project config paths are made absolute and must exist."""
+    raw = load_raw(path)
+    _refuse_secrets(path, raw)
+    try:
+        bot = BotConfig.model_validate(raw)
+    except ValidationError as e:
+        raise _invalid(path, e) from e
+    base = path.resolve().parent
+    projects = {key: [(base / p).resolve() for p in paths] for key, paths in bot.projects.items()}
+    missing = [f"{key}: {p}" for key, paths in projects.items() for p in paths if not p.is_file()]
+    if missing:
+        raise ConfigError(f"{path}: project configs not found: {'; '.join(missing)}")
+    return bot.model_copy(update={"projects": projects})
 
 
 GH_TOKEN_COMMAND = ["gh", "auth", "token"]

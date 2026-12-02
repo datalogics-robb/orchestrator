@@ -109,9 +109,10 @@ def entries(model: type[BaseModel] = Config, prefix: str = "", depth: int = 0) -
     return out
 
 
-def as_markdown() -> str:
+def as_markdown(model: type[BaseModel] = Config) -> str:
+    title = "Slack bot configuration reference" if model is not Config else "Configuration reference"
     lines = [
-        "# Configuration reference",
+        f"# {title}",
         "",
         "Every key the orchestrator accepts. Unknown keys are errors. Paths expand `~`; a `command` is "
         "either one string split like a shell would or a list of arguments. Secrets are never values here: "
@@ -120,7 +121,7 @@ def as_markdown() -> str:
         "| Key | Type | Required | Default | Description |",
         "|---|---|---|---|---|",
     ]
-    for e in entries():
+    for e in entries(model):
         lines.append(
             "| `{}` | {} | {} | {} | {} |".format(
                 e.path,
@@ -133,5 +134,5 @@ def as_markdown() -> str:
     return "\n".join(lines) + "\n"
 
 
-def as_text() -> list[Entry]:
-    return entries()
+def as_text(model: type[BaseModel] = Config) -> list[Entry]:
+    return entries(model)

@@ -81,6 +81,35 @@ err = Console(stderr=True)
 
 DEFAULT_CONFIG = Path("orchestrator.yaml")
 REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_BOT_CONFIG = Path("slack.yaml")
+
+EXAMPLE_BOT_CONFIG = """\
+# Slack bot configuration for `orchestrator slack`. Secrets come from the environment or
+# ~/.netrc; nothing sensitive lives here. docs/slack-app-manifest.yaml creates the Slack app.
+version: 1
+
+slack:
+  channel: C0123456789                # the #orchestrator channel's ID (channel details, at the bottom)
+  team: T0123456789                   # the workspace's ID
+  bot_auth:
+    token_env: ORCHESTRATOR_SLACK_BOT_TOKEN   # xoxb-..., from OAuth & Permissions
+  app_auth:
+    token_env: ORCHESTRATOR_SLACK_APP_TOKEN   # xapp-..., an app-level token with connections:write
+
+# The bot's thread map, audit log, pidfile, and slack.log. Runs live in each project's state_dir.
+state_dir: ~/.orchestrator-slack
+
+# Every run as a dry run (no push, PR, or Jira write-back) while trying the bot out.
+dry_run: true
+
+# Jira project key -> the config that works on its issues; paths are relative to this file.
+# A list means the bot asks in the thread which repository, unless the message says
+# ("Fix APDFLINT-12 in docling").
+projects:
+  APDFL: configs/pdfl18_all.yaml
+  NOR: pdfconverter.yaml
+  APDFLINT: [configs/docling.yaml, configs/tag-processor.yaml]
+"""
 
 EXAMPLE_CONFIG = """\
 # Orchestrator configuration. One file per target repository.
@@ -263,20 +292,27 @@ def _root(
 
 @app.command()
 def init(
-    path: Path = typer.Argument(
-        DEFAULT_CONFIG, help="Where to write the example config. Refuses to overwrite an existing file."
+    path: Path | None = typer.Argument(
+        None,
+        help="Where to write the example config (orchestrator.yaml, or slack.yaml with --slack). Refuses to "
+        "overwrite an existing file.",
+        show_default=False,
     ),
+    slack: bool = typer.Option(False, "--slack", help="Write an example Slack bot config instead."),
 ) -> None:
     """Write a commented example configuration to start from.
 
     The example covers every section: tracker, confluence, repo, shares, mcp, build, test,
-    agents, scheduler, and hooks. Edit it, then run `doctor`.
+    agents, scheduler, and hooks. Edit it, then run `doctor`. With `--slack`, the example is
+    the Slack bot's config instead, which routes Jira projects to configs like that one.
     """
+    path = path or (DEFAULT_BOT_CONFIG if slack else DEFAULT_CONFIG)
     if path.exists():
         err.print(f"[red]{path} already exists[/red]")
         raise typer.Exit(1)
-    path.write_text(EXAMPLE_CONFIG, encoding="utf-8")
-    console.print(f"Wrote {path}. Edit it, then run [bold]orchestrator doctor --config {path}[/bold].")
+    path.write_text(EXAMPLE_BOT_CONFIG if slack else EXAMPLE_CONFIG, encoding="utf-8")
+    then = f"orchestrator slack --config {path} --check" if slack else f"orchestrator doctor --config {path}"
+    console.print(f"Wrote {path}. Edit it, then run [bold]{then}[/bold].")
 
 
 @app.command()
@@ -736,6 +772,80 @@ def serve(
     raise typer.Exit(code)
 
 
+@app.command("slack")
+def slack_bot(
+    config: Path = typer.Option(
+        DEFAULT_BOT_CONFIG, "--config", "-c", help="Path to the Slack bot config.", show_default=True
+    ),
+    detach: bool = typer.Option(
+        False,
+        "--detach",
+        help="Start the bot in the background with output to <state_dir>/slack.log, wait until it is connected, "
+        "and return.",
+    ),
+    stop: bool = typer.Option(False, "--stop", help="Stop the bot running from this config's state_dir."),
+    show_status: bool = typer.Option(
+        False, "--status", help="Print the running bot's pid; exit 1 when none is running."
+    ),
+    check: bool = typer.Option(
+        False, "--check", help="Run every startup check, then exit without listening in the channel."
+    ),
+    offline: bool = typer.Option(
+        False,
+        "--offline",
+        help="Skip the checks that reach Slack, Jira, GitHub, and the agents' logins. With --check only.",
+    ),
+) -> None:
+    """Start and follow work from a Slack channel.
+
+    A message in the channel such as "Fix Jira card APDFL-1234" or "Look at NOR-1234" starts a
+    run for that issue, with the config its project key maps to, and the bot follows the run in
+    the message's thread: progress, the pull request, or why it was blocked. Replies in the thread
+    reach the work: a question for the worker, an instruction for a blocked task, `approve` for a
+    paused one, and `status`, `cancel`, `resume`, and `retry`. Reply `help` in a thread for the
+    details.
+
+    The bot connects to Slack over Socket Mode, so nothing listens on a port. It drives the runs
+    itself, as `serve` does, and refuses to start while `serve` runs for any of its projects.
+    """
+    from orchestrator.config.loader import load_bot_config
+    from orchestrator.slack import daemon as bot_daemon
+    from orchestrator.web import daemon
+
+    if sum((detach, stop, show_status, check)) > 1:
+        err.print("[red]give at most one of --detach, --stop, --status, --check[/red]")
+        raise typer.Exit(2)
+    if offline and not check:
+        err.print("[red]--offline needs --check: the bot cannot listen without reaching Slack[/red]")
+        raise typer.Exit(2)
+    try:
+        cfg = load_bot_config(config)
+    except ConfigError as e:
+        err.print(f"[red]{e}[/red]")
+        raise typer.Exit(2) from None
+    files = bot_daemon.files(cfg)
+    if stop:
+        raise typer.Exit(daemon.stop(files, say=console.print))
+    if show_status:
+        record = daemon.read_record(files)
+        if record is None:
+            console.print(f"no Slack bot is running from {cfg.state_dir}")
+            raise typer.Exit(1)
+        state = "listening" if record.ready else "starting"
+        console.print(f"{state} in {record.url} (pid {record.pid}); log: {files.log}")
+        raise typer.Exit(0)
+    if detach:
+        raise typer.Exit(
+            daemon.detach(files, ["slack", "--config", str(config.resolve())], say=console.print)
+        )
+    code = asyncio.run(
+        bot_daemon.serve_bot(
+            cfg, config.resolve(), REPO_ROOT, online=not offline, check_only=check, say=console.print
+        )
+    )
+    raise typer.Exit(code)
+
+
 def _parse_age(text: str) -> timedelta:
     m = re.fullmatch(r"(\d+)([dhm])", text)
     if not m:
@@ -991,15 +1101,20 @@ def config_reference(
     section: str | None = typer.Option(
         None, "--section", help="Only keys under this top-level section, e.g. agents or shares."
     ),
+    slack: bool = typer.Option(
+        False, "--slack", help="The Slack bot's config (`orchestrator slack`) instead."
+    ),
 ) -> None:
     """Document every key the YAML configuration accepts, with type, default, and meaning.
 
     Generated from the schema, so it is always in step with what the loader validates.
     """
     from orchestrator.config.reference import as_markdown, as_text
+    from orchestrator.config.schema import BotConfig, Config
 
+    model = BotConfig if slack else Config
     if fmt == "markdown":
-        text = as_markdown()
+        text = as_markdown(model)
         if section:
             text = "\n".join(
                 line
@@ -1015,7 +1130,7 @@ def config_reference(
     table.add_column("type")
     table.add_column("default")
     table.add_column("description")
-    for e in as_text():
+    for e in as_text(model):
         if section and not e.path.split(".")[0] == section:
             continue
         key = ("  " * e.depth) + e.path.rsplit(".", 1)[-1]

@@ -22,9 +22,9 @@ sequencing, isolation, credentials, validation, and the paper trail.
 |---|---|---|
 | Agent runtime | Per role, chosen in YAML. v1 ships Claude Code for the worker and Codex for the reviewer; Gemini CLI, OpenCode, and Hermes are further adapters behind the same interface | Every runtime is a subprocess adapter implementing `AgentRunner` and declaring its capabilities. The pipeline adapts to missing capabilities (section 4.4). A cross-vendor reviewer avoids the worker and reviewer sharing blind spots. |
 | Target repos | One GitHub repo per YAML config, any language | Build and test commands must be declared in YAML; nothing language-specific is hard-coded. |
-| Work intake | CLI: issue or epic keys passed explicitly | No daemon, webhook, or polling in v1. Intake is an interface so JQL polling can be added later. |
+| Work intake | CLI: issue or epic keys passed explicitly. Revised 2026-12-02: also a Slack channel (section 7.6) | No webhook or polling. Intake is an interface so JQL polling can be added later. The Slack bot submits explicit keys too, one per request, through the same run manager as the web page. |
 | Deployment | Developer workstation, foreground CLI | Single user. Credentials come from the developer's own environment. |
-| Identity | The orchestrator is run by a regular user, with that user's identity and permissions: their OS account, CLI logins, tokens, and ssh access to build machines. Revised 2026-10-08. | No service accounts, dedicated build accounts, or elevated permissions are required, and the orchestrator never creates them. It does what the user could do by hand, and nothing more. The controls in section 7 bound what agents do with those permissions; they don't swap in a different identity. Agent work is marked as such in what it writes (Jira comments, PR bodies), not by the account it comes from. |
+| Identity | The orchestrator is run by a regular user, with that user's identity and permissions: their OS account, CLI logins, tokens, and ssh access to build machines. Revised 2026-10-08. Revised 2026-12-02: that user may be an ordinary account dedicated to the orchestrator (`devauto` on a Windows build machine), when it serves a Slack channel. | No elevated permissions are required, and the orchestrator never creates accounts. A dedicated account is still an ordinary, unprivileged user holding its own logins and keys, not a shared service identity. It does what the user could do by hand, and nothing more. The controls in section 7 bound what agents do with those permissions; they don't swap in a different identity. Agent work is marked as such in what it writes (Jira comments, PR bodies), not by the account it comes from. |
 | Build/test knowledge | Declared in YAML per repo | Predictable and auditable; the worker never invents build commands. |
 | Review loop | 2 review rounds by default, configurable | Bounded cost. Unresolved blocking findings after the cap produce a findings report, not a PR. |
 | Jira write-back | Comment with status and PR link, transition status, attach findings when blocked | Needs a Jira token with write scope for the project. Transition names are configurable. |
@@ -765,6 +765,10 @@ Two things cross the per-run boundary and are documented rather than hidden:
 - The reviewer prompt explicitly asks whether the change does anything the issue did not
   ask for (scope creep, new network calls, new dependencies, credential-looking strings).
 
+- Slack messages are untrusted in the same way. A thread reply reaches an agent only as a
+  question or an instruction in the task's conversation, which the prompt frames as the
+  operator's words about the task. It never becomes configuration, a command, or a path.
+
 ### 7.4 Bounding cost and runaway behavior
 
 - Per-role `max_turns`, wall-clock timeout, and `max_budget_usd`; exceeding any one is
@@ -779,6 +783,29 @@ Two things cross the per-run boundary and are documented rather than hidden:
   page) is appended to `audit.jsonl` with timestamp, run id, key, and the exact payload.
 - `--dry-run` executes everything up to and including local commit and review, then prints
   what it *would* post or push.
+
+### 7.6 Slack intake and who is an operator
+
+`orchestrator slack` (the README's "Slack intake") widens "the operator" from one person holding the
+web token to every member of one Slack channel. The rules that keep that safe:
+
+- **The channel is the boundary.** The bot reads only top-level messages and thread replies
+  from people in the configured channel and workspace. Direct messages, other channels, bots,
+  and Slack Connect guests from other workspaces are ignored. A private channel makes
+  membership a deliberate grant.
+- **Starting work is explicit.** Only a message that begins with a request and names a key
+  starts a run, because every run spends money. Each Jira project key maps to a config in the
+  bot's YAML; a key whose project is not mapped is refused.
+- **Every action is attributed.** The Slack user id and name are recorded as the client of
+  every submit, question, instruction, approval, cancel, resume, and retry, in the bot's audit
+  log, the run's audit log, and the task's conversation.
+- **Slack gets nothing an agent could not see in a PR.** Outgoing text goes through the
+  redactor of every routed config, and agent and Jira text is escaped so it cannot become
+  Slack markup (mentions, links).
+- **Only the bot process talks to Slack.** Agents never receive a Slack token, as they never
+  receive any other.
+- **One driver per project.** The bot takes each project's `serve.pid` lock, so the bot and
+  `serve` never drive the same runs.
 
 ## 8. Flexibility points
 
@@ -796,7 +823,9 @@ Two things cross the per-run boundary and are documented rather than hidden:
 - **Test selection**: three strategies behind one protocol; new ones register by name.
 - **Hooks**: shell hooks at defined lifecycle points for repo-specific setup.
 - **Multiple repos**: `orchestrator run --config a.yaml --config b.yaml` accepts several
-  configs; routing an issue to a config is by Jira component or label in a future version.
+  configs. The Slack bot routes an issue to a config by its Jira project key, asking in the
+  thread when one project spans several repositories; routing by component or label is a
+  future addition.
 
 ## 9. Ease of use
 

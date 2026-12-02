@@ -1,0 +1,33 @@
+# The Slack app `orchestrator slack` connects as. Create it at https://api.slack.com/apps
+# ("Create New App" > "From a manifest"), install it to the workspace, then:
+#   - Basic Information > App-Level Tokens: generate a token with scope connections:write
+#     (xapp-...); this is slack.app_auth.
+#   - OAuth & Permissions: the Bot User OAuth Token (xoxb-...); this is slack.bot_auth.
+#   - In the channel: /invite @orchestrator
+display_information:
+  name: orchestrator
+  description: Turns Jira issues into reviewed pull requests, and reports in the request's thread.
+features:
+  bot_user:
+    display_name: orchestrator
+    always_online: true
+oauth_config:
+  scopes:
+    bot:
+      - channels:history   # read messages in a public channel it is in
+      - groups:history     # ... and in a private one
+      - channels:read      # check at startup that it is in the channel
+      - groups:read
+      - chat:write         # post and update its thread messages
+      - reactions:write    # mark requests as seen, done, blocked, or failed
+      - users:read         # name the person who asked, in the audit log and the task's conversation
+settings:
+  event_subscriptions:
+    bot_events:
+      - message.channels
+      - message.groups
+  interactivity:
+    is_enabled: false
+  org_deploy_enabled: false
+  socket_mode_enabled: true
+  token_rotation_enabled: false

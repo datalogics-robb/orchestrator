@@ -9,6 +9,7 @@ rich
 structlog
 fastapi
 uvicorn
+websockets
 # development
 pytest
 pytest-asyncio

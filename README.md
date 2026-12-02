@@ -224,6 +224,85 @@ requires `web.auth`, which names where the operator's token lives; browsers log 
 `web.tls` serves HTTPS. The design, including the control tabs still to come, is in
 [`docs/web-monitor-design.md`](docs/web-monitor-design.md).
 
+## Slack intake
+
+`orchestrator slack` lets anyone in one Slack channel start work and follow it. A message in
+the channel that begins with a request starts a run for that issue:
+
+> Fix Jira card APDFL-1234
+> Look at NOR-1234
+> Fix APDFLINT-12 in docling, dry run
+
+A key mentioned in passing ("did anyone fix APDFL-1234?") starts nothing. The bot reacts 👀,
+picks the config for the issue's project key, and follows the run in the message's thread. It
+posts an opening message, keeps one status message up to date (stage, fix round, cost), and
+posts each fix round and the outcome. The outcome is the pull request link, why the task was
+blocked and its questions for the reporter, the error, or the specification or failing tests
+waiting for approval. When the task stops, a ✅, 🛑, ❌, or ⏳ reaction marks the request.
+
+Replies in the thread reach the work. They do the same things as the web page's task panel:
+
+- **A question** (ending in `?`, or starting `ask:`) goes to the worker, which answers in its
+  own session with read-only access. The answer is posted in the thread.
+- **For a blocked task,** any other reply is an instruction. The task is reopened with it and
+  the worker carries on.
+- **For a task waiting for approval,** `approve` (or `approve: <decisions>`) accepts it. Any other
+  reply sends it back to be rewritten.
+- `status`, `cancel`, `resume` (after a restart or a cancel), `retry` (failed and blocked tasks),
+  and `help`.
+
+The worker can be reached only once it has stopped. While it is working, the bot says so; reply
+`cancel` first if it should stop. When a run has several issues (an epic), start the reply with
+the key: `APDFL-12: try the other branch`.
+
+**Setting it up:**
+
+1. Create the channel, `#orchestrator` (private, so membership is deliberate).
+2. Create the Slack app from `docs/slack-app-manifest.yaml` and install it. Generate an
+   app-level token with scope `connections:write` (`xapp-…`), and copy the bot token (`xoxb-…`).
+   Put both in environment variables or `~/.netrc`; never in YAML. Invite the bot to the channel.
+3. `bin/orchestrator init --slack` writes `slack.yaml`. Fill in the channel and workspace IDs, and
+   map each Jira project key to the config that works on it. A project whose issues live in
+   several repositories maps to a list; the bot asks which one unless the message names it.
+   `config-reference --slack` lists every key.
+4. Keep `dry_run: true` until a run has gone end to end, then turn it off.
+
+```bash
+bin/orchestrator slack --check            # every startup check, including Slack; then exit
+bin/orchestrator slack                    # foreground; Ctrl-C or SIGTERM stops it (Windows: --stop)
+bin/orchestrator slack --detach           # background, output to <state_dir>/slack.log
+bin/orchestrator slack --status
+bin/orchestrator slack --stop
+```
+
+The bot connects to Slack over Socket Mode, an outbound websocket, so nothing listens on a port
+and the machine needs no inbound access. It drives the runs itself, the way `serve` does, with
+each project's `web.max_concurrent_runs` and `web.resume_on_start`. It locks each project's
+`serve.pid`, so `serve` and the bot never drive the same runs: stop `serve` for a project before
+starting the bot. The bot's own state (the thread-to-run map and its audit log of Slack
+requests) lives in its `state_dir`; the runs stay in each project's.
+
+**Who can do what:** anyone in the channel (and in the configured workspace) can start work and
+talk to the worker. Everyone in the channel is an operator. Each request and reply is recorded
+as `slack:<user id> (<name>)` in the bot's audit log, in the run's audit log, and in the task's
+conversation. Messages from other channels, direct messages, bots, and people from other
+workspaces are ignored. Slack text reaches agents only the way the web page's does: as a
+question or an instruction in the task's conversation.
+
+**Running it as a build user on Windows** (`devauto`, for example). The bot runs as an ordinary,
+unprivileged account dedicated to it. That account holds the agents' logins, the GitHub and Jira
+credentials, and the ssh keys for the build machines:
+
+- Start it from a Task Scheduler task that runs as that user, *whether the user is logged on or
+  not*, with the password stored so that the user's profile and Credential Manager are loaded.
+  Run `slack --check` from the same task once: it probes every agent login the way the bot
+  will. A login that works only in an interactive session (a subscription login kept by the
+  desktop session, for example) fails there and needs an API key (`token_env`) instead.
+- Shares must be UNC paths; mapped drives belong to a logon session.
+- Builds for other platforms use `platforms:` as below. Windows' own OpenSSH client (`ssh.exe`)
+  is the transport, and its keys and `known_hosts` live in that user's `%USERPROFILE%\.ssh`. Run
+  `orchestrator doctor` (online) as that user to check every build machine.
+
 ## Builds on other platforms
 
 Some bugs only reproduce on one platform. `run --platform linux-armv8 KEY` pins the run's tasks to

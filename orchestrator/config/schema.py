@@ -7,6 +7,7 @@ carries a description; `orchestrator config-reference` renders them.
 
 from __future__ import annotations
 
+import re
 import shlex
 import sys
 from pathlib import Path
@@ -676,3 +677,71 @@ class Config(StrictModel):
     @property
     def db_path(self) -> Path:
         return self.resolved_state_dir / "state.db"
+
+
+def _paths(value: Any) -> Any:
+    return [value] if isinstance(value, str | Path) else value
+
+
+ProjectConfigs = Annotated[list[UserPath], BeforeValidator(_paths)]
+"""One project config path, or a list of them when one Jira project spans several repositories."""
+
+
+class SlackConfig(StrictModel):
+    """The Slack app the bot connects as, over Socket Mode, and the one channel it listens in."""
+
+    channel: str = Field(
+        pattern=r"^[CG][A-Z0-9]+$",
+        description="ID of the channel the bot listens in (C… or G…, from the channel's details). Messages "
+        "anywhere else, including direct messages, are ignored.",
+    )
+    team: str = Field(
+        pattern=r"^T[A-Z0-9]+$",
+        description="ID of the Slack workspace (T…). Messages from people in other workspaces, such as a "
+        "Slack Connect guest, are ignored.",
+    )
+    bot_auth: AuthRef = Field(
+        description="Where the bot token (xoxb-…) lives: token_env or netrc_machine. Used to post and read."
+    )
+    app_auth: AuthRef = Field(
+        description="Where the app-level token (xapp-…, scope connections:write) lives: token_env or "
+        "netrc_machine. Opens the Socket Mode connection."
+    )
+
+    @model_validator(mode="after")
+    def _no_cli_login(self) -> SlackConfig:
+        if self.bot_auth.use_cli_login or self.app_auth.use_cli_login:
+            raise ValueError("slack: use token_env or netrc_machine; Slack has no CLI login")
+        return self
+
+
+class BotConfig(StrictModel):
+    """`orchestrator slack`: starts and steers work from a Slack channel, one thread per Jira issue."""
+
+    version: Literal[1] = Field(description="Bot config format version. Must be 1.")
+    slack: SlackConfig = Field(description="The Slack app and channel.")
+    state_dir: UserPath = Field(
+        description="Where the bot keeps its thread-to-run map, audit log, pidfile, and log. The runs "
+        "themselves live in each project config's own state_dir."
+    )
+    projects: dict[str, ProjectConfigs] = Field(
+        description="Jira project key to the orchestrator config that works on its issues, e.g. "
+        "`APDFL: configs/pdfl18_all.yaml`. Relative paths are relative to this file. A list means the "
+        "project's issues can belong to several repositories; the bot asks in the thread which one, unless "
+        "the message names it (`Fix APDFLINT-12 in docling`)."
+    )
+    dry_run: bool = Field(
+        False,
+        description="Start every run as a dry run: no push, pull request, or Jira write-back. For trying "
+        "the bot out; a message saying `dry run` asks for one regardless.",
+    )
+
+    @field_validator("projects")
+    @classmethod
+    def _project_keys(cls, v: dict[str, list[Path]]) -> dict[str, list[Path]]:
+        for key, paths in v.items():
+            if not re.fullmatch(r"[A-Z][A-Z0-9_]*", key):
+                raise ValueError(f"'{key}' is not a Jira project key (upper case, e.g. APDFL)")
+            if not paths:
+                raise ValueError(f"{key}: give at least one config")
+        return v
