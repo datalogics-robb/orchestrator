@@ -302,7 +302,7 @@ def test_the_node_mounts_a_missing_share_on_macos_only(
         if argv[-1] == "smb://ivy/support":
             mounted.add("/Volumes/support")
             return subprocess.CompletedProcess(argv, 0, "", "")
-        return subprocess.CompletedProcess(argv, 1, "", "no such share")
+        return subprocess.CompletedProcess(argv, 1, "", "Finder got an error: AppleEvent timed out. (-1712)")
 
     monkeypatch.setattr(node, "_is_mounted", lambda path: path in mounted)
     monkeypatch.setattr(node.subprocess, "run", finder)
@@ -315,7 +315,10 @@ def test_the_node_mounts_a_missing_share_on_macos_only(
 
     states = _node_mounts(capsys, *wanted, "--mount=/Volumes/gone=smb://ivy/gone")
     assert [m["state"] for m in states] == ["mounted", "mounted_now", "failed"]
-    assert states[2]["detail"] == "no such share"
+    assert (
+        "(-1712)" in states[2]["detail"]
+        and "allow sshd-keygen-wrapper to control Finder" in states[2]["detail"]
+    )
     assert [c[0] for c in calls] == ["osascript", "osascript"] and "Finder" in " ".join(calls[0])
 
     # any other system reports the share missing instead of mounting it

@@ -181,6 +181,26 @@ platforms:                            # build machines for `run --platform NAME`
       - host: peanut
       - host: acorn
 
+  # `run --platform macos-x64`: the Intel Macs kratos, pinecone, and pinesol (macOS 15), also Jenkins
+  # agents, set up like macos-armv8. The PATH is the one their Jenkins node definitions share.
+  macos-x64:
+    aliases: ["mac intel", "intel mac", "macos x86_64", "macos x64"]
+    ssh:
+      user: devauto
+    root: /Users/devauto/robb/orchestrator
+    # no checkout: the first sync sends every file
+    max_concurrent_builds: 1
+    env:
+      PATH: /Library/Frameworks/Python.framework/Versions/3.13/bin:/Library/Frameworks/Python.framework/Versions/3.14/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:/Library/Apple/usr/bin
+      PIP_CONFIG_FILE: /dev/null
+    mounts:
+      /Volumes/raid: smb://ivy/raid
+      /Volumes/support: smb://ivy/support
+    nodes:
+      - host: kratos
+      - host: pinecone
+      - host: pinesol
+
 web:                                    # `orchestrator serve`: the status page and control
   host: 127.0.0.1                       # any other address requires auth
   port: 8766                            # 8765 is the pdfl18_all daemon's

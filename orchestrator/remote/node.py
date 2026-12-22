@@ -39,7 +39,7 @@ import tarfile
 import threading
 import time
 
-VERSION = 3
+VERSION = 4
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 KEEP_ENV = ("HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "SHELL", "TMPDIR", "PATH")
 KILL_GRACE_SECONDS = 10
@@ -369,7 +369,16 @@ def _mount(url: str) -> str:
         return "Finder did not finish mounting it; is the login's desktop session waiting for a password?"
     except OSError as e:
         return f"osascript could not run: {e}"
-    return "" if done.returncode == 0 else (done.stderr.strip() or f"osascript exit {done.returncode}")
+    if done.returncode == 0:
+        return ""
+    problem = done.stderr.strip() or f"osascript exit {done.returncode}"
+    if "(-1712)" in problem or "(-1743)" in problem:
+        # Finder never answered, or macOS refused the request: the login has not allowed ssh to control Finder
+        problem += (
+            "; on the machine, allow sshd-keygen-wrapper to control Finder (System Settings > Privacy & "
+            "Security > Automation), and save the share's password in the login's keychain"
+        )
+    return problem
 
 
 def op_mounts(args: argparse.Namespace) -> int:

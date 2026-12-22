@@ -477,6 +477,15 @@ login to be signed in at the console with the password saved. On any other syste
 fails, the task fails naming the share. `nodes check` reports an unmounted share and leaves it
 alone. Checked on 2026-12-21: `support` unmounted on `acorn` was reported, then mounted again.
 
+Finder only obeys an ssh session the login has allowed: macOS records the consent for
+`sshd-keygen-wrapper` to control Finder under Privacy & Security > Automation. Without it the
+request times out (AppleEvent error -1712), and the task fails saying so.
+
+**`macos-x64`**, configured on 2026-12-22: the Intel Jenkins agents `kratos`, `pinecone`, and
+`pinesol` (macOS 15), set up like `macos-armv8`. The same operations were checked on all three.
+Mounting a missing share works on `pinecone`; on `kratos` and `pinesol` that consent was not
+granted, so there the shares must already be mounted.
+
 Where the implementation goes beyond the sections above:
 
 - **The node script is installed or upgraded automatically** when a task is pinned and the
