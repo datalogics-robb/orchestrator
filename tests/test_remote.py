@@ -23,7 +23,7 @@ from orchestrator.config.schema import Config, PlatformConfig
 from orchestrator.intake.base import ExplicitKeys
 from orchestrator.pipeline.runtime import build_runtime
 from orchestrator.pipeline.scheduler import run_all
-from orchestrator.remote import delta
+from orchestrator.remote import delta, node
 from orchestrator.remote.builds import RemoteBuilds
 from orchestrator.remote.client import DirectTransport, Machine, NodeClient, NodeError, SshTransport
 from tests import fakes
@@ -265,6 +265,104 @@ async def test_a_timeout_kills_the_job_on_the_machine(tmp_path: Path) -> None:
     await asyncio.sleep(3.5)
     assert not marker.exists()
     assert (await client.info())["running_jobs"] == 0
+
+
+# --- required mounts ----------------------------------------------------------------------------
+
+
+def test_mount_urls_are_share_urls_without_a_password(tmp_path: Path) -> None:
+    ok = PlatformConfig.model_validate(
+        _platform(tmp_path, None, mounts={"/Volumes/raid": "smb://user@ivy/raid"})
+    )
+    assert ok.mounts == {"/Volumes/raid": "smb://user@ivy/raid"}
+    for mounts in (
+        {"Volumes/raid": "smb://ivy/raid"},
+        {"/Volumes/raid": "smb://user:secret@ivy/raid"},
+        {"/r": "ivy"},
+    ):
+        with pytest.raises(ValueError, match="mounts"):
+            PlatformConfig.model_validate(_platform(tmp_path, None, mounts=mounts))
+
+
+def _node_mounts(capsys: pytest.CaptureFixture[str], *args: str) -> list[dict[str, str]]:
+    assert node.main(["mounts", "--root", "/machine-root", *args]) == 0
+    report: list[dict[str, str]] = json.loads(capsys.readouterr().out)["mounts"]
+    return report
+
+
+def test_the_node_mounts_a_missing_share_on_macos_only(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(node.os.path, "isabs", lambda path: str(path).startswith("/"))
+    mounted = {"/Volumes/raid"}
+    calls: list[list[str]] = []
+
+    def finder(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        if argv[-1] == "smb://ivy/support":
+            mounted.add("/Volumes/support")
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return subprocess.CompletedProcess(argv, 1, "", "no such share")
+
+    monkeypatch.setattr(node, "_is_mounted", lambda path: path in mounted)
+    monkeypatch.setattr(node.subprocess, "run", finder)
+    monkeypatch.setattr(node.platform, "system", lambda: "Darwin")
+    wanted = ["--mount=/Volumes/raid=smb://ivy/raid", "--mount=/Volumes/support=smb://ivy/support"]
+
+    # a check alone reports and mounts nothing
+    states = _node_mounts(capsys, *wanted, "--check-only")
+    assert [m["state"] for m in states] == ["mounted", "missing"] and not calls
+
+    states = _node_mounts(capsys, *wanted, "--mount=/Volumes/gone=smb://ivy/gone")
+    assert [m["state"] for m in states] == ["mounted", "mounted_now", "failed"]
+    assert states[2]["detail"] == "no such share"
+    assert [c[0] for c in calls] == ["osascript", "osascript"] and "Finder" in " ".join(calls[0])
+
+    # any other system reports the share missing instead of mounting it
+    mounted.discard("/Volumes/support")
+    calls.clear()
+    monkeypatch.setattr(node.platform, "system", lambda: "Linux")
+    states = _node_mounts(capsys, wanted[1])
+    assert states[0]["state"] == "failed" and "only macOS" in states[0]["detail"] and not calls
+
+
+@pytest.mark.usefixtures("fake_runners")
+async def test_a_share_that_cannot_be_mounted_fails_the_task_before_anything_runs(
+    config_dict: dict, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = _remote_config(config_dict, tmp_path, None)
+    raw = yaml.safe_load(path.read_text())
+    raw["platforms"]["armtest"]["mounts"] = {
+        "/Volumes/raid": "smb://ivy/raid",
+        "/Volumes/support": "smb://ivy/support",
+    }
+    path.write_text(yaml.safe_dump(raw))
+
+    async def installed(self: NodeClient) -> dict[str, object]:
+        return {"version": node.VERSION, "running_jobs": 0}
+
+    async def mounts(self: NodeClient, *, mount: bool = True) -> list[dict[str, str]]:
+        assert mount
+        return [
+            {"path": "/Volumes/raid", "url": "smb://ivy/raid", "state": "mounted_now", "detail": ""},
+            {
+                "path": "/Volumes/support",
+                "url": "smb://ivy/support",
+                "state": "failed",
+                "detail": "no session",
+            },
+        ]
+
+    monkeypatch.setattr(NodeClient, "ensure_installed", installed)
+    monkeypatch.setattr(NodeClient, "mounts", mounts)
+    rt, results, events = await _remote_run(path, ["PROJ-1"], platform="armtest")
+    assert results[0].state == "FAILED"
+    assert "arm-1: required share not mounted: /Volumes/support (no session)" in results[0].error
+    names = [e["event"] for e in events]
+    assert (
+        "node_mount" in names and "node_mount_error" in names
+    )  # what was mounted is audited, and what was not
+    assert "node_prepare" not in names and "remote_command" not in names
 
 
 # --- the pipeline on a platform -----------------------------------------------------------------

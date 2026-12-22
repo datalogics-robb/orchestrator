@@ -476,6 +476,9 @@ def _remote_path(value: str | None, where: str) -> None:
         raise ValueError(f"{where}: {value!r} must be an absolute path on the build machine")
 
 
+_MOUNT_URL = re.compile(r"^(smb|afp|nfs)://([^/:@\s]+@)?[^/:@\s]+(:\d+)?/[^\s]+$")
+
+
 class SshConfig(StrictModel):
     """How the orchestrator logs in to a platform's build machines. Host keys are always checked."""
 
@@ -533,12 +536,26 @@ class PlatformConfig(StrictModel):
     env: dict[str, str] = Field(
         {}, description="Environment variables for commands on the machines (`build.env` stays local)."
     )
+    mounts: dict[str, str] = Field(
+        {},
+        description="Network shares every machine of the platform must have mounted, as mount point to share "
+        "URL, e.g. {/Volumes/raid: smb://server/raid}. They are checked when a task is pinned and before each "
+        "of its steps. A macOS machine mounts a missing one through Finder, with the password saved in the "
+        "login's keychain, which needs that login's desktop session; any other machine with one missing fails "
+        "the task. The URL may name a user but never a password.",
+    )
     nodes: list[NodeConfig] = Field(min_length=1, description="The platform's build machines.")
 
     @model_validator(mode="after")
     def _paths(self) -> PlatformConfig:
         _remote_path(self.root, "root")
         _remote_path(self.checkout, "checkout")
+        for path, url in self.mounts.items():
+            _remote_path(path, "mounts")
+            if not _MOUNT_URL.match(url):
+                raise ValueError(
+                    f"mounts[{path}]: {url!r} must be an smb://, afp://, or nfs:// share URL without a password"
+                )
         for node in self.nodes:
             _remote_path(node.root, f"nodes[{node.host}].root")
             _remote_path(node.checkout, f"nodes[{node.host}].checkout")

@@ -234,6 +234,14 @@ class NodeClient:
         result: dict[str, Any] = await self._op("sync", run_id, key, stdin=payload, timeout=1800)
         return result
 
+    async def mounts(self, *, mount: bool = True) -> list[dict[str, str]]:
+        """Each of the platform's `mounts` with its state: mounted, mounted_now, missing, or failed."""
+        pairs = [f"--mount={path}={url}" for path, url in self.machine.cfg.mounts.items()]
+        result: dict[str, list[dict[str, str]]] = await self._op(
+            "mounts", *pairs, *([] if mount else ["--check-only"])
+        )
+        return result["mounts"]
+
     async def cancel(self, run_id: str, key: str, job: str) -> None:
         await self._op("cancel", run_id, key, job, timeout=60)
 

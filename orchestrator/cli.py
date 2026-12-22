@@ -236,6 +236,7 @@ hooks:
 #     root: /home/builder/orchestrator    # task directories and the node script
 #     checkout: /home/builder/repo        # optional clone to start task directories from
 #     max_concurrent_builds: 1
+#     mounts: {}                          # shares each machine must have mounted, e.g. {/Volumes/raid: smb://server/raid}
 #     nodes: [{host: arm-build-01}, {host: arm-build-02}]
 
 web:                                    # `orchestrator serve`: the status page and control
@@ -930,7 +931,9 @@ def nodes_check(
     """Connect to each build machine and report what the orchestrator needs from it.
 
     Read-only: it runs the node script's `info` and changes nothing. A machine without the node
-    script, or with an older one, is reported; `orchestrator nodes install` fixes that.
+    script, or with an older one, is reported; `orchestrator nodes install` fixes that. A share
+    under the platform's `mounts` that is not mounted is reported too, and left alone: a task
+    mounts it when it needs it.
     """
     from orchestrator.remote.node import VERSION
 
@@ -940,13 +943,17 @@ def nodes_check(
 
     async def probe(m: Machine) -> dict[str, Any] | NodeError:
         try:
-            return await NodeClient(m).info()
+            client = NodeClient(m)
+            info = await client.info()
+            if m.cfg.mounts and info.get("version", 0) >= VERSION:
+                info["mounts"] = await client.mounts(mount=False)
+            return info
         except NodeError as e:
             return e
 
     answers = asyncio.run(_each(probe, selected))
     table = Table(title="build machines")
-    for col in ("platform", "host", "status", "arch", "python", "free", "jobs", "checkout"):
+    for col in ("platform", "host", "status", "arch", "python", "free", "jobs", "mounts", "checkout"):
         table.add_column(col)
     failures = 0
     for m, info in zip(selected, answers, strict=True):
@@ -956,7 +963,7 @@ def nodes_check(
                 "[yellow]node script missing: run nodes install[/yellow]" if missing else f"[red]{info}[/red]"
             )
             failures += 0 if missing else 1
-            table.add_row(m.platform, m.host, status, "", "", "", "", m.checkout or "")
+            table.add_row(m.platform, m.host, status, "", "", "", "", "", m.checkout or "")
             continue
         status = "[green]ok[/green]"
         if info.get("version", 0) < VERSION:
@@ -970,6 +977,8 @@ def nodes_check(
                 note = f"[yellow]{m.checkout} ({checkout.get('remote')}: not {repo_name}?)[/yellow]"
             else:
                 note = f"{m.checkout} ({checkout.get('remote')})"
+        unmounted = [x["path"] for x in info.get("mounts", []) if x["state"] != "mounted"]
+        mounts = f"[yellow]not mounted: {', '.join(unmounted)}[/yellow]" if unmounted else "ok"
         table.add_row(
             m.platform,
             m.host,
@@ -978,6 +987,7 @@ def nodes_check(
             str(info.get("python", "")),
             _gib(info.get("free_bytes")),
             str(info.get("running_jobs", "")),
+            mounts if m.cfg.mounts and "mounts" in info else "",
             note or "none (first sync sends every file)",
         )
     console.print(table)

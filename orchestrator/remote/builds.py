@@ -93,10 +93,33 @@ class RemoteBuilds:
     def fetch_url(self, machine: Machine) -> str:
         return machine.cfg.fetch_url or f"git@github.com:{self.cfg.repo.github}.git"
 
+    async def ensure_mounts(self, rt: Runtime, task: TaskState, machine: Machine) -> None:
+        """The task fails unless every share its platform needs is mounted on the machine, mounting what is not."""
+        if not machine.cfg.mounts:
+            return
+        client = self.client(machine)
+        try:
+            await client.ensure_installed()  # a task pinned earlier may meet a node script without `mounts`
+            states = await client.mounts()
+        except NodeError as e:
+            raise _failed(e) from e
+        for m in states:
+            if m["state"] == "mounted_now":
+                rt.audit.record("node_mount", task.key, machine=machine.host, path=m["path"], url=m["url"])
+        missing = [
+            f"{m['path']} ({m['detail'] or m['state']})"
+            for m in states
+            if not m["state"].startswith("mounted")
+        ]
+        if missing:
+            rt.audit.record("node_mount_error", task.key, machine=machine.host, missing=missing)
+            raise Failed(f"{machine.host}: required share not mounted: " + "; ".join(missing))
+
     async def prepare(self, rt: Runtime, task: TaskState) -> None:
         """A fresh task directory on the task's machine at the base commit; the next sync starts from there."""
         machine = self.machine(task)
         assert task.base_sha
+        await self.ensure_mounts(rt, task, machine)
         try:
             await self.client(machine).prepare(
                 rt.run_id, task.key, task.base_sha, self.fetch_url(machine), self.cfg.repo.base_branch
@@ -141,6 +164,7 @@ class RemoteBuilds:
         """Like `build.runner.run_step`, on the task's machine: sync, then run each command until one fails."""
         machine = self.machine(task)
         client = self.client(machine)
+        await self.ensure_mounts(rt, task, machine)
         await self.sync(rt, task, wt)
         step = StepResult(name)
         log_dir.mkdir(parents=True, exist_ok=True)

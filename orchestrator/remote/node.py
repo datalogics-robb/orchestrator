@@ -16,6 +16,9 @@ Operations:
                                         ARGV in src/, in its own process group; killed when stdin
                                         reaches EOF, which is what a dropped ssh connection looks like
   cancel RUN KEY JOB                    kill a job's process group
+  mounts [--mount PATH=URL]... [--check-only]
+                                        JSON saying whether each PATH is a mount point; on macOS a
+                                        missing one is mounted from URL first, unless --check-only
   clean RUN [KEY] | clean --older-than-days N
                                         remove task directories and their worktree registrations
 """
@@ -36,10 +39,12 @@ import tarfile
 import threading
 import time
 
-VERSION = 2
+VERSION = 3
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 KEEP_ENV = ("HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "SHELL", "TMPDIR", "PATH")
 KILL_GRACE_SECONDS = 10
+MOUNT_TIMEOUT_SECONDS = 60
+MOUNT_SETTLE_SECONDS = 15
 
 
 class Refused(Exception):
@@ -329,6 +334,68 @@ def op_cancel(args: argparse.Namespace) -> int:
     return 0
 
 
+def _is_mounted(path: str) -> bool:
+    return os.path.ismount(path)
+
+
+def _mount(url: str) -> str:
+    """Mount a share URL on macOS; the answer is what went wrong, or empty.
+
+    Finder does the mounting, not this process: it runs in the login's desktop session, whose
+    keychain holds the share's saved password, so no credential passes through here.
+    """
+    if platform.system() != "Darwin":
+        return f"only macOS machines mount shares themselves, and this is {platform.system()}"
+    script = [
+        "on run argv",
+        f"with timeout of {MOUNT_TIMEOUT_SECONDS} seconds",
+        'tell application "Finder" to mount volume (item 1 of argv)',
+        "end timeout",
+        "end run",
+    ]
+    argv = ["osascript"]
+    for line in script:
+        argv += ["-e", line]
+    try:
+        done = subprocess.run(
+            [*argv, url],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            stdin=subprocess.DEVNULL,
+            timeout=MOUNT_TIMEOUT_SECONDS + 15,
+        )
+    except subprocess.TimeoutExpired:
+        return "Finder did not finish mounting it; is the login's desktop session waiting for a password?"
+    except OSError as e:
+        return f"osascript could not run: {e}"
+    return "" if done.returncode == 0 else (done.stderr.strip() or f"osascript exit {done.returncode}")
+
+
+def op_mounts(args: argparse.Namespace) -> int:
+    report: list[dict[str, str]] = []
+    for pair in args.mount:
+        path, sep, url = pair.partition("=")
+        if not sep or not url or not path.startswith("/"):
+            raise Refused(f"invalid --mount {pair!r}")
+        entry = {"path": path, "url": url, "state": "mounted", "detail": ""}
+        report.append(entry)
+        if _is_mounted(path):
+            continue
+        if args.check_only:
+            entry["state"] = "missing"
+            continue
+        problem = _mount(url)
+        deadline = time.monotonic() + MOUNT_SETTLE_SECONDS
+        while not problem and not _is_mounted(path) and time.monotonic() < deadline:
+            time.sleep(0.5)
+        if not problem and not _is_mounted(path):
+            problem = f"{url} was mounted, but not at {path}"
+        entry["state"], entry["detail"] = ("failed", problem) if problem else ("mounted_now", "")
+    print(json.dumps({"mounts": report}))
+    return 0
+
+
 def op_clean(args: argparse.Namespace) -> int:
     removed: list[str] = []
     if args.older_than_days is not None:
@@ -388,6 +455,9 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("run")
     sp.add_argument("key")
     sp.add_argument("job")
+    sp = add("mounts")
+    sp.add_argument("--mount", action="append", default=[])
+    sp.add_argument("--check-only", action="store_true")
     sp = add("clean")
     sp.add_argument("run", nargs="?")
     sp.add_argument("key", nargs="?")
@@ -401,6 +471,7 @@ OPS = {
     "sync": op_sync,
     "run": op_run,
     "cancel": op_cancel,
+    "mounts": op_mounts,
     "clean": op_clean,
 }
 

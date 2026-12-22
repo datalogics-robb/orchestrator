@@ -459,6 +459,24 @@ and the root and checkout are in the operator's folder (`/home/rocky/robb`). The
 operator's clone of their fork; base commits come from `fetch_url` (default
 `git@github.com:<repo.github>.git`).
 
+A second platform, `macos-armv8`, was configured on 2026-12-13: the Jenkins agents `peanut`
+(macOS 26) and `acorn` (macOS 15), reached as `devauto@` with the operator's default ssh key, with
+the root in `/Users/devauto/robb/orchestrator` and no checkout. A non-interactive ssh login there
+gets only the system PATH, whose `python3` is 3.9: that runs the node script, and the platform's
+`env` gives build commands the PATH the Jenkins node definitions set (Python 3.13 first). Checked
+on both machines: `nodes install`, `nodes check`, prepare, run with that environment, a timeout
+that left `running_jobs` at 0, and clean. No build or task has run there yet.
+
+**Required mounts.** A platform's `mounts` (mount point to share URL) names the shares each of its
+machines must have mounted; `macos-armv8` lists `/Volumes/raid` and `/Volumes/support`. The node
+script's `mounts` operation (script version 3) checks them when a task's directory is prepared
+and before each of its steps. On macOS it mounts a missing one by asking Finder, which runs in the
+login's desktop session and reads the share's password from that login's keychain: an ssh session
+cannot read the keychain, and no credential travels from the orchestrator host. That needs the
+login to be signed in at the console with the password saved. On any other system, or when Finder
+fails, the task fails naming the share. `nodes check` reports an unmounted share and leaves it
+alone. Checked on 2026-12-21: `support` unmounted on `acorn` was reported, then mounted again.
+
 Where the implementation goes beyond the sections above:
 
 - **The node script is installed or upgraded automatically** when a task is pinned and the

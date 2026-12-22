@@ -157,6 +157,26 @@ platforms:                            # build machines for `run --platform NAME`
     max_concurrent_builds: 1
     nodes: [{host: 10.200.0.224}, {host: 10.200.0.78}]
 
+  # `run --platform macos-armv8`: peanut (macOS 26) and acorn (macOS 15), also Jenkins agents, reached
+  # with the operator's default ssh key as the shared devauto login. A non-interactive ssh login gets
+  # only the system PATH (Python 3.9), so env repeats what the Jenkins node definitions set.
+  macos-armv8:
+    aliases: [macos, "mac arm", "apple silicon", darwin]
+    ssh:
+      user: devauto
+    root: /Users/devauto/robb/orchestrator
+    # no checkout: neither machine has a clone, so the first sync sends every file
+    max_concurrent_builds: 1
+    env:
+      PATH: /Library/Frameworks/Python.framework/Versions/3.13/bin:/Library/Frameworks/Python.framework/Versions/3.14/bin:/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin
+      PIP_CONFIG_FILE: /dev/null
+    mounts:                              # checked before every step; Finder mounts a missing one from the keychain
+      /Volumes/raid: smb://ivy/raid
+      /Volumes/support: smb://ivy/support
+    nodes:
+      - host: peanut
+      - host: acorn
+
 web:                                    # `orchestrator serve`: the status page and control
   host: 127.0.0.1                       # any other address requires auth
   port: 8765
