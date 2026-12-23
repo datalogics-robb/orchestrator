@@ -554,7 +554,7 @@ async def test_a_restart_resumes_the_run_in_its_thread(
         await asyncio.wait_for(hanging.started.wait(), 30)
         run_id = h.runs.run_ids[0]
     # the bot shut down mid-run: the thread says so, and the run is left interrupted
-    assert any(p.startswith(":pause_button: Interrupted") for p in h.slack.posts("8.1"))
+    assert any(p.startswith(":double_vertical_bar: Interrupted") for p in h.slack.posts("8.1"))
     hanging.release()
     async with _bot(config_dict, config_path, tmp_path, web_cfg={"resume_on_start": True}, dry_run=True) as h:
         await h.bot.resume_interrupted()

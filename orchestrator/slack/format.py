@@ -185,5 +185,5 @@ def ended_text(status: str) -> str | None:
     if status == "cancelled":
         return ":no_entry_sign: Cancelled. Reply `resume` to carry on from where it stopped."
     if status == "interrupted":
-        return ":pause_button: Interrupted (the bot stopped or the run hit an error). Reply `resume` to carry on."
+        return ":double_vertical_bar: Interrupted (the bot stopped or the run hit an error). Reply `resume` to carry on."
     return None
