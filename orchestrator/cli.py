@@ -233,6 +233,7 @@ hooks:
 #     aliases: [aarch64, arm64]
 #     traits: [unix, linux, armv8]        # an agent asks for the code's trait; any platform listing it will do
 #     same_as_host: []                    # e.g. [linux-aarch64]: on such a host the local build is this platform
+#     last_resort: false                  # true: build here only for code no other platform can build
 #     ssh: {user: builder, identity_file: ~/.ssh/build_key}
 #     root: /home/builder/orchestrator    # task directories and the node script
 #     checkout: /home/builder/repo        # optional clone to start task directories from

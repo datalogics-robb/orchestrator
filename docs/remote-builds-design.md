@@ -672,6 +672,23 @@ request times out (AppleEvent error -1712), and the task fails saying so.
 Mounting a missing share works on `pinecone`; on `kratos` and `pinesol` that consent was not
 granted, so there the shares must already be mounted.
 
+**`linux-x64`**, configured on 2026-12-23: the Jenkins agents `cougar` and `rea` (Rocky Linux 9),
+reached as `devauto@` with the root in `/devlocal/devauto/robb/orchestrator` and no checkout.
+
+**`aix-ppc64`**, configured on 2026-12-23, ahead of milestone R3: `kantipur` (AIX 7.2, PowerPC
+64-bit), reached as `devauto@kantipur`. The login's
+own PATH has Python 3.14, which runs the node script unchanged; the platform's `env` gives build
+commands the PATH the Jenkins node definition sets (Python 3.11, cmake 3.31, git under
+`/opt/nolib/bin`). Checked there: install, prepare, two syncs, a step with that environment, a
+timeout that left `running_jobs` at 0, and clean. `/raid` is present and `/support` is not. No
+build has run there. `nodes check` shows its architecture as the machine's hardware id, which is
+what Python reports on AIX.
+
+The platform is `last_resort: true`: it has the `unix` trait, but a requirement another platform
+can build never goes to it, however short its queue. It is chosen for what only it has (`aix`,
+`ppc64`, `big-endian`), and once it is building a task it covers that task's other requirements
+too.
+
 Where the implementation goes beyond the sections above:
 
 - **The node script is installed or upgraded automatically** when a task is pinned and the

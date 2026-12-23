@@ -221,6 +221,21 @@ platforms:                            # where platform-specific code is built: t
       - host: pinecone
       - host: pinesol
 
+  aix-ppc64:
+    aliases: [aix, "aix 7.2", "aix 64", powerpc, ppc64]
+    traits: [unix, aix, ppc64, big-endian, 64-bit]
+    last_resort: true                     # only for code no other platform builds: `unix` goes to Linux or macOS
+    ssh:
+      user: devauto
+    root: /devlocal/devauto/robb/orchestrator
+    # no checkout: the first sync sends every file
+    max_concurrent_builds: 1
+    env:
+      PATH: /opt/cmake-3.31/bin:/opt/Python-3.11/bin:/opt/nolib/bin:/opt/freeware/bin:/usr/bin:/etc:/usr/sbin:/usr/ucb:/usr/bin/X11:/sbin:/usr/java8_64/bin
+      PIP_CONFIG_FILE: /dev/null
+    nodes:
+      - host: kantipur
+
 web:                                    # `orchestrator serve`: the status page and control
   host: 127.0.0.1                       # any other address requires auth
   port: 8765

@@ -107,8 +107,9 @@ def choose(
 
     A requirement the host covers, one that is waived, and one a platform the task already builds on
     covers add nothing. Otherwise the platform is added that covers the most requirements still
-    open, then has the shortest `queue`, then comes first in the config. `unusable` platforms (no
-    machine answered) are never added.
+    open, then has the shortest `queue`, then comes first in the config. A `last_resort` platform
+    is added only when no other platform covers the requirement. `unusable` platforms (no machine
+    answered) are never added.
     """
     on_host = host_traits(cfg)
     skip = waived(task)
@@ -139,6 +140,7 @@ def choose(
         if not candidates:
             unmet.append(open_.pop(0))
             continue
+        candidates = [p for p in candidates if not cfg.platforms[p].last_resort] or candidates
         best = min(
             candidates,
             key=lambda p: (

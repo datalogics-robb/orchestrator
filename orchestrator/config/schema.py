@@ -526,6 +526,12 @@ class PlatformConfig(StrictModel):
         "platform's build: the platform's traits are covered without contacting a machine. A platform may list "
         "this and no `nodes`.",
     )
+    last_resort: bool = Field(
+        False,
+        description="Build here only for code no other configured platform can build. A general requirement such "
+        "as `unix` then goes to the other platforms that have the trait, and this one is used for what only it "
+        "has (its own name, `aix`). For a slow or scarce machine.",
+    )
     ssh: SshConfig | None = Field(
         None, description="Login for every machine of this platform. Required when it has `nodes`."
     )

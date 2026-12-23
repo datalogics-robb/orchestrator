@@ -125,6 +125,22 @@ def test_the_shorter_queue_breaks_a_tie_and_an_unusable_platform_is_passed_over(
     assert list(task.platforms_required) == ["lin-x64"]
 
 
+def test_a_last_resort_platform_builds_only_what_nothing_else_can(config_dict: dict) -> None:
+    aix = _platform("aix-1", ["unix", "aix"], last_resort=True)
+    cfg = Config.model_validate({**config_dict, "platforms": {"aix": aix, **PLATFORMS}})
+    task = _task("unix")
+    assert platforms.choose(cfg, task, queue=lambda p: 0 if p == "aix" else 9) == []
+    assert list(task.platforms_required) == ["lin-arm"]  # however short its queue, and though it comes first
+    task = _task("aix", "unix")
+    assert platforms.choose(cfg, task) == []
+    assert task.platforms_required == {
+        "aix": ["aix", "unix"]
+    }  # once it is building the task, it covers the rest
+    task = _task("unix")
+    assert platforms.choose(cfg, task, unusable=frozenset({"lin-arm", "lin-x64", "mac"})) == []
+    assert list(task.platforms_required) == ["aix"]
+
+
 def test_a_requirement_nothing_covers_is_unmet_until_the_operator_waives_it(cfg: Config) -> None:
     task = _task("aix", "linux")
     assert [r["trait"] for r in platforms.choose(cfg, task)] == ["aix"]
