@@ -11,3 +11,4 @@ requirements.txt
 /.ruff_cache
 /.mypy_cache
 /orchestrator.yaml
+.env
