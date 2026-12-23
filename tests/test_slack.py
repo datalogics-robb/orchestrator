@@ -8,6 +8,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl
 
 import httpx
 import pytest
@@ -149,6 +150,13 @@ def test_bot_config_refuses_tokens_missing_configs_and_bad_keys(tmp_path: Path, 
 # -- a fake Slack ----------------------------------------------------------------------------------
 
 
+def _form(request: httpx.Request) -> dict[str, Any]:
+    """A call's arguments, which must arrive form-encoded: Slack's read methods refuse a JSON body."""
+    if request.content:
+        assert request.headers["content-type"] == "application/x-www-form-urlencoded"
+    return dict(parse_qsl(request.content.decode("utf-8"), keep_blank_values=True))
+
+
 class FakeSlack:
     """The Web API as an httpx transport: records every call and answers like Slack would."""
 
@@ -158,7 +166,7 @@ class FakeSlack:
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         method = request.url.path.rsplit("/", 1)[-1]
-        body = json.loads(request.content or b"{}")
+        body = _form(request)
         self.calls.append((method, body))
         result: dict[str, Any] = {"ok": True}
         if method == "chat.postMessage":
@@ -409,7 +417,7 @@ async def test_outgoing_text_is_redacted_and_rate_limits_waited_out() -> None:
         attempts["n"] += 1
         if attempts["n"] == 1:
             return httpx.Response(429, headers={"Retry-After": "0"})
-        seen.append(json.loads(request.content)["text"])
+        seen.append(_form(request)["text"])
         return httpx.Response(200, json={"ok": True, "ts": "1.0"})
 
     redactor = Redactor()
@@ -555,3 +563,33 @@ async def test_a_restart_resumes_the_run_in_its_thread(
         posts = h.slack.posts("8.1")
         assert ":arrow_forward: Resumed after a restart." in posts
         assert any("passed its build, tests, and review" in p for p in posts)
+
+
+async def test_the_check_refuses_an_app_token_that_cannot_open_a_connection(
+    config_path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TEST_SLACK_BOT", "xoxb-test-bot-token-0123456789")
+    monkeypatch.setenv("TEST_SLACK_APP", "xapp-test-app-token-0123456789")
+    bot_cfg = load_bot_config(_bot_yaml(tmp_path, {"PROJ": config_path.name}, dry_run=True))
+    slack = FakeSlack()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("apps.connections.open"):
+            return httpx.Response(200, json={"ok": False, "error": "invalid_auth"})
+        return slack.handler(request)
+
+    web = SlackWeb("xoxb-t", Redactor(), transport=httpx.MockTransport(handler))
+    said: list[str] = []
+    code = await serve_bot(
+        bot_cfg,
+        tmp_path / "slack.yaml",
+        Path.cwd(),
+        check_only=True,
+        checks=False,
+        say=said.append,
+        web=web,
+        handle_signals=False,
+    )
+    await web.aclose()
+    assert code == 1
+    assert any("app token cannot open a Socket Mode connection (invalid_auth)" in line for line in said)

@@ -3,14 +3,16 @@
 The bot locks `<state_dir>/slack.pid` in its own state directory, and each project's
 `serve.pid` too, so neither a second bot nor `orchestrator serve` drives the same runs alongside
 it. Before connecting it runs each project's doctor checks (as `serve` does) and checks the Slack
-side: the tokens resolve, the bot token belongs to the configured workspace, and the bot is a
-member of the channel. `--stop` works as it does for `serve`: SIGTERM on POSIX, and a stopfile,
-`slack.stop`, that the bot polls for on every platform.
+side: the tokens resolve, the bot token belongs to the configured workspace, the bot is a
+member of the channel, and the app token can open a Socket Mode connection. `--stop` works as
+it does for `serve`: SIGTERM on POSIX, and a stopfile, `slack.stop`, that the bot polls for on
+every platform.
 """
 
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import os
 import signal
 import socket as sockets
@@ -145,11 +147,17 @@ async def serve_bot(
             for path, project_cfg in projects.items():
                 failures = await startup_checks(project_cfg, repo_root, Health(), online=online)
                 problems += [f"{path.name}: {c.area}: {c.detail}" for c in failures]
+        if connect is websocket_connect and importlib.util.find_spec("websockets") is None:
+            problems.append("slack: the websockets package is not installed; run mkenv to update the venv")
         web = web or SlackWeb(bot_token, redactor)
         bot_user: str | None = None
         if online:
             bot_user, slack_problems = await check_slack(cfg, web)
             problems += slack_problems
+            try:
+                await web.socket_url(app_token)
+            except SlackError as e:
+                problems.append(f"slack: the app token cannot open a Socket Mode connection ({e.error})")
         if problems:
             for line in problems:
                 say(f"doctor: {redactor.redact(line)}")

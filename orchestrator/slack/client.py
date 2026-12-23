@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -28,6 +29,11 @@ def clip(text: str, limit: int = MAX_TEXT) -> str:
     return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
 
+def _form_value(value: Any) -> str:
+    """A form field as Slack reads it: text as it is, anything else (a flag, a number) as JSON."""
+    return value if isinstance(value, str) else json.dumps(value)
+
+
 class SlackWeb:
     """Calls the Web API as the bot. Text is redacted and clipped before it leaves the process."""
 
@@ -50,10 +56,15 @@ class SlackWeb:
         await self._http.aclose()
 
     async def call(self, method: str, *, token: str | None = None, **params: Any) -> dict[str, Any]:
-        """POST a method with JSON arguments; waits out rate limits and raises SlackError on `ok: false`."""
+        """POST a method with form arguments; waits out rate limits and raises SlackError on `ok: false`.
+
+        Form encoding is the one every method accepts: the methods that read (conversations.info,
+        users.info, chat.getPermalink) answer `invalid_arguments` to a JSON body.
+        """
         headers = {"Authorization": f"Bearer {token or self._token}"}
+        form = {name: _form_value(value) for name, value in params.items()}
         for attempt in range(RATE_LIMIT_RETRIES + 1):
-            response = await self._http.post(method, json=params, headers=headers)
+            response = await self._http.post(method, data=form, headers=headers)
             if response.status_code == 429 and attempt < RATE_LIMIT_RETRIES:
                 await self._sleep(float(response.headers.get("Retry-After", "1")))
                 continue
