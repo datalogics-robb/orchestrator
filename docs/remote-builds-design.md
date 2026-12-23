@@ -1,11 +1,12 @@
 # Remote Builds: Design
 
-Status: proposal, 2026-09-27; identity model revised 2026-10-08. The core of R1 is implemented,
-2026-10-08, with the operator trigger only (section 13). This extends `design-plan.md`: when a
-bug needs a particular platform, its builds and tests run on a build machine for that platform,
-while the agents stay on the orchestrator host.
+Status: proposal, 2026-09-27; identity model revised 2026-10-08; platform model revised
+2026-12-23. The core of R1 is implemented with the earlier model, in which a task is pinned to
+one platform (section 13); the 2026-12-23 revision is not implemented yet. This extends
+`design-plan.md`: a task's builds and tests run on a build machine for every platform its change
+touches, while the agents stay on the orchestrator host.
 
-Settled on 2026-09-27, revised 2026-10-08:
+Settled on 2026-09-27, revised 2026-10-08 and 2026-12-23:
 
 - **The operator's own identity.** The orchestrator is run by a regular user, with that user's
   identity and permissions (`design-plan.md` section 2). It reaches a build machine with the
@@ -26,30 +27,67 @@ Settled on 2026-09-27, revised 2026-10-08:
   agents, are allowed with a per-machine command limit (`max_concurrent_builds`).
 - Each machine is configured with a **root directory** to work in and, optionally, the path of
   an existing **checkout** of the repository there.
-- **ssh is used only when necessary**: when the bug report states that the problem is
-  platform-specific and names the platform, or when the bug can't be resolved on the
-  orchestrator host. Every other task runs locally, exactly as today.
+- **A task is never pinned to one platform.** The product is cross-platform and most changes
+  touch some platform-specific code, so a task builds and tests on every platform its change
+  needs (section 3), before the pull request opens.
+- **The code decides, and the agent reads it.** A remote build happens only for platform-specific
+  code the host does not compile or execute. The worker, fixer, or reviewer finds that by
+  examining the code the change touches; the operator can add a platform too. No platform is
+  built by default.
+- **As general as the code.** A requirement is stated at the level the code is specific to.
+  Code that is Linux-specific but not architecture-specific is covered by one Linux machine of
+  either architecture; code for every non-Windows system is covered by any one of them.
+- **CI's matrix is not repeated.** CI builds most platforms on every pull request. A task builds
+  the fewest platforms that compile and run each piece of its platform-specific code once.
+- **The host always does the commits.** Pre-commit, the commit, the push, and the pull request
+  happen on the orchestrator host, including for an issue reported on "Linux 64" or "Windows 32"
+  that cannot be reproduced there.
+- **One build at a time per machine.** A machine runs one step at a time. The slot is held for
+  that step, not for the task: when case 1's build on a machine finishes, case 2's can start
+  there, and case 1's next step waits its turn.
+- **One orchestrator.** It runs as a single daemon. That one process owns the machines' slots and
+  the task directories on them; the design does not coordinate several orchestrators sharing a
+  machine.
+- **CI is the second check, never the first.** No platform-specific code reaches a pull request
+  without having been compiled and tested on a platform that compiles it. When a needed platform has no
+  reachable machine, the task stops and says so; it does not hand the question to CI.
 
 ## 1. Goal
 
-Some bug reports only reproduce on one platform: Win32, Linux on arm64, AIX. Today every build
-and test runs in the local worktree on the orchestrator host, so the worker can't reproduce
-those bugs, and the red check and test gates prove nothing about the platform that matters.
+The software is cross-platform: Windows, macOS on two architectures, Linux on two, AIX. Most
+issues involve some platform-specific code, either because the bug only occurs on one platform or
+because a fix in shared code needs a counterpart in each platform's branch. A build on the
+orchestrator host compiles only the host's branches, so a worker on Windows that edits a
+`localtime_r` call for Unix produces code nobody has compiled when the pull request opens.
 
-The goal is for such a task to move its platform-sensitive commands to a build machine for the
-right platform. That covers the agent's own builds while it investigates, and the
-orchestrator's build, red-check, and test gates. Most tasks never leave the orchestrator host.
+The goal is that every piece of platform-specific code in a change is compiled and exercised
+once before the pull request opens: a task's build, red-check, and test gates run on the host
+and on the fewest other platforms that cover the code the host does not, and the worker and
+fixer can build on those platforms while they work. A pull request states, for each platform,
+what was built and tested there.
 
-Out of scope: checking a change on every platform. Once the PR is open, the existing Jenkins CI
-does that. The orchestrator proves the fix on the one platform the bug needs and leaves the
-rest to CI.
+Jenkins CI still runs on every pull request. Its role is secondary verification: it repeats the
+check on the full matrix and catches what the orchestrator's set of platforms missed. It is not
+where a change is compiled for the first time.
+
+Out of scope: repeating CI's matrix. Shared code that the host compiles and runs is not rebuilt
+elsewhere, and code specific to an operating system is not built on each of its architectures.
+Also out of scope: platforms no machine is configured for (section 3.4 says what happens when
+one of those is needed), and more than one orchestrator using the same machines.
 
 ## 2. Decisions
 
 | Topic | Decision | Why |
 |---|---|---|
-| When a task goes remote | Only when (a) the bug report states the problem is platform-specific and names the platform, (b) the worker can't reproduce or resolve the bug locally and the report names the platform it occurs on, or (c) the operator passes `--platform`. Otherwise it stays local. | Remote builds cost setup time on another machine and add a network dependency. Local stays the default. |
-| Who decides (a) and (b) | The worker, which must quote the sentence in the issue that names the platform. The orchestrator checks the quote is really in the issue and the platform is configured. | "States that the problem is platform-specific" is a judgment about prose, not a field. The quote check stops a guessed platform from sending a task to a node. |
+| Which platforms a task builds on | The host, plus the fewest configured platforms that cover the task's **requirements**: the platform traits (`linux`, `unix`, `macos`, `armv8`, ...) of the platform-specific code the host does not compile or execute. No platform is required by default. Requirements only grow during a task. | Remote builds cost machine time on machines shared with CI, which will build the whole matrix anyway. The orchestrator's job is the first compile of code the host skipped, once. |
+| How specific a requirement is | As specific as the code. Code under a Linux conditional requires `linux`, met by `linux-x64` or `linux-armv8`; code for all non-Windows systems requires `unix`, met by any Linux, macOS, or AIX platform; only architecture-specific code names an architecture. | Building both Linux architectures for code that does not differ between them doubles the machine time and proves nothing new. |
+| Pinning | None. A task has one build directory per required platform, each on one machine, and its gates run on all of them in parallel. | One platform per task cannot verify a change that has a Windows branch and a Unix branch, which is the common case. |
+| Who decides | The agent states requirements by examining the code: which conditionals, platform directories, and per-platform build files the change touches, or the bug's code path runs through. The orchestrator checks each trait is known and chooses the platforms. An agent can add a requirement; nothing an agent says removes one. | What a change needs is a fact about the code's conditionals, which the agent has read. The issue's wording ("Linux 64") is a lead to follow into the code, not a trigger by itself. Making every request additive removes the need for the quoted-evidence check of the earlier model. |
+| Instances | One orchestrator daemon. Machine slots and task directories are owned by that process. | It is deployed as a daemon. Coordinating several processes would need locking on the machines for a case that is not planned. |
+| The host | Always builds, and always runs pre-commit, the commit, the push, and the PR. A bug in code the host does not execute need not reproduce on the host. | The agents, the clone, and the credentials are there. A host build still catches compile errors in shared code quickly. |
+| Machine sharing | One step at a time per machine (`max_concurrent_builds: 1`). The slot is taken for one step and released when it ends, so tasks take turns on a machine while each keeps its own build directory there. | The machines are CI agents. Holding a machine for a task's whole life would idle it during agent turns, which are most of a task's time. |
+| A needed platform with no machine | The task is blocked with reason `missing-platform`, naming the platform and why it was needed. The operator can answer "continue without X", which is recorded in the PR body. | Skipping silently would make CI the first build again. The decision to go without belongs to a person and must be visible. |
+| Role of CI | Secondary verification on the full matrix after the PR opens. | It is slower to answer, and its failures arrive after review. It still covers platforms the rules judged unaffected. |
 | Where agents run | Always on the orchestrator host. Only build and test commands move. | The Claude subscription login is tied to the operator's login session. Claude Code doesn't run on AIX. Hooks, MCP, `orchestrator-cp`, and the audit log all assume the host. Keeping agents off the machines also keeps their logins and tokens off them. |
 | Identity on the machine | The operator's own ssh login: their user, key, `known_hosts`, and ssh config, as in `ssh -i ~/.ssh/engineering-dl.pem rocky@10.200.0.78`. | The orchestrator acts as the operator everywhere (`design-plan.md` section 2). Asking for a dedicated account would mean an administrator, and a second identity, on every machine. |
 | Machines | Any machine the operator can ssh to for the platform. Dedicated ones are preferred; shared ones, such as CI agents, get a low `max_concurrent_builds`. | A dedicated machine leaves CI's CPU and disk alone. When the only machines for a platform are CI agents, a command limit and a separate `root` let both share them. |
@@ -57,94 +95,160 @@ rest to CI.
 | What runs on the machine | A single standard-library Python script, `orchestrator-node`, run as an ordinary remote command over that login: `ssh ... python3 <root>/node.py <operation> ...`. No daemon, nothing installed outside `root`. | A machine that builds pdfl18 needs Python 3 for mkenv and invoke anyway. One script gives every platform the same operations, process handling, and path checks. |
 | Directories | `root` (required): where per-task directories go. `checkout` (optional): an existing clone that task directories are created from as git worktrees. | With a checkout, starting a task sends only the task's changes, not the whole repository. Without one, the first sync sends every tracked file. |
 | Moving source | git on the host works out what changed since the last sync; a gzipped tar stream built with Python's `tarfile` carries it, and the node script unpacks it. | git already knows which files changed and which are ignored, so the machine keeps no manifest. The stream doesn't depend on rsync or GNU tar, which AIX lacks. |
-| Build directories | One task directory on one machine, kept for the task's whole life. | Incremental builds: a pdfl18 build is allowed 180 minutes, so a full rebuild every round is not an option. |
-| How agents reach a machine | An `orchestrator-build` helper, staged only for remote tasks, that asks the orchestrator process to run a command. `ssh`, `scp`, `rsync`, and `sftp` join the commands agents are denied. | Same model as `orchestrator-cp`: every remote command is checked against an allowlist, bounded, and audited, and the agent never needs the key. |
-| Jenkins | Not used. | Automated CI already runs on Jenkins; the orchestrator doesn't duplicate it. |
+| Build directories | One task directory per required platform, each on one machine, kept for the task's whole life. | Incremental builds: a pdfl18 build is allowed 180 minutes, so a full rebuild every round is not an option. |
+| How agents reach a machine | An `orchestrator-build --on PLATFORM` helper that asks the orchestrator process to run a command on that platform's machine. `ssh`, `scp`, `rsync`, and `sftp` join the commands agents are denied. | Same model as `orchestrator-cp`: every remote command is checked against an allowlist, bounded, and audited, and the agent never needs the key. |
+| Jenkins | Not driven by the orchestrator. Its agents may be build machines, reached over ssh like any other. | CI keeps running on every PR as the second check. Starting Jenkins jobs from a task would put the first build back in CI's queue and behind its credentials. |
 
-## 3. When a task goes remote
+## 3. Which platforms a task builds on
 
 ```
-CONTEXT ──▶ TRIAGING ──┬── report states platform X ──────────▶ WORKTREE (pinned to X) ──▶ WORKING (remote gates)
-   │                   └── otherwise ─────────────────────────▶ WORKTREE (local) ──▶ WORKING (local)
-   │                                                                                     │
-   └─ --platform X: skip TRIAGING, pin to X                         worker: needs_platform X, with evidence
-                                                                                         ▼
-                                                                         ESCALATING: pin to X, remote setup
-                                                                                         ▼
-                                                                           WORKING again, same session, remote gates
+CONTEXT ──▶ WORKTREE ──▶ WORKING ──▶ BUILDING ──▶ TESTING ──▶ COMMITTING ──▶ REVIEWING ──▶ PR
+              │             │            │  each gate fans out to every required platform  │
+              │             │            └──────────────── FIXING ◀── any platform failed ─┘
+   requirements = none      │
+   (the host always         └─ the worker names the traits of code the host skips, through the
+    builds)                    helper or in its result; so do the fixer, reviewer, and operator
 ```
 
-### 3.1 Trigger (a): the report says so, found by triage
+### 3.1 Requirements and the platforms that meet them
 
-A new TRIAGING state runs between CONTEXT and WORKTREE, before any local setup, so a task headed
-for a remote machine doesn't pay for a local bootstrap first. It runs only when at least one
-remote platform is configured and `--platform` wasn't given.
+A task carries `requirements`: a list of traits, each with who stated it and why. It starts empty
+and only grows. From it the orchestrator derives `platforms_required`, the platforms it builds on
+besides the host.
 
-It is one short, read-only call to the worker's runtime. The prompt contains the issue and its
-comments (not the codebase), and the call is capped at a few turns. It returns a small contract:
+**Traits.** Each configured platform lists the traits it has (section 4), from general to
+specific: for `linux-armv8`, `unix`, `linux`, `armv8`, `64-bit`. A requirement is one trait or a
+combination that one platform must have together (`linux+armv8`), or a platform's own name.
 
-```json
-{"platform_specific": true,
- "platform": "windows-x64",
- "evidence": "This only happens on Windows; the same file renders correctly on macOS and Linux."}
+**Who states a requirement:**
+
+| Source | When | How |
+|---|---|---|
+| The worker or fixer, while working | Any time in its turn | `orchestrator-build --on TRAIT` (section 7). |
+| The worker or fixer, in its result | End of its turn | `platform_requirements`: one entry per piece of platform-specific code the change touches or the bug runs through, with the trait and the file and conditional it comes from. |
+| The reviewer | In its review | A finding may name a trait whose code the change touches but that no built platform covered. It is added, and the finding goes to the fixer like any other. |
+| The operator | Any time | `run --also-on NAME` (repeatable), "build on NAME" in the task's Slack thread or web page, or `resume --also-on`. |
+
+No requirement exists by default, and nothing in the configuration creates one. The agent states
+them from the code, and its prompt says how:
+
+- It is given the traits of the host and of each configured platform, with their `aliases`.
+- **It looks at the code, not the issue's label.** For each file it changes, and each code path
+  the bug runs through, it finds what selects that code: a preprocessor conditional, a platform
+  directory, a per-platform build file, a runtime check of the operating system.
+- **Code the host compiles and runs needs nothing more.** Shared code, and code specific to the
+  host's own platform, is covered by the host build. CI builds it everywhere else.
+- **Code the host does not compile or execute is a requirement**, stated as generally as the
+  conditional allows: `#ifdef __linux__` is `linux`, `#ifndef _WIN32` on a Windows host is
+  `unix`, `#if defined(__aarch64__)` is `armv8`, a macOS-only source file is `macos`.
+- **An issue reported on one platform** ("Linux 64", "Windows 32") tells it where to look. If
+  the code path involved is shared and the bug reproduces on the host, there is no requirement.
+  If the path goes through code the host does not execute, that code's trait is the requirement,
+  and not reproducing on the host is expected rather than a reason to block.
+- It lists each requirement with its file and conditional in its result.
+
+**How the orchestrator chooses platforms.** It picks the fewest configured platforms such that
+every requirement is met by at least one of them or by the host:
+
+1. A requirement the host's own traits meet is covered by the host build and adds nothing.
+2. A platform the task already builds on is reused before a new one is added. `linux`, then
+   later `unix`, is one Linux machine, not two.
+3. Among platforms that would do equally, it takes the one whose machines have the shortest
+   queue.
+4. The choice is kept. A requirement that was met by `linux-armv8` stays there for the task's
+   life, so its build directory stays incremental.
+
+So a change with a Windows branch and a `#ifndef _WIN32` branch, on a Windows host, builds on the
+host and on one non-Windows platform. It builds on both Linux architectures only if it has code
+that differs between them.
+
+A trait that no configured platform has is not refused: it is a requirement nothing can meet,
+which section 3.4 handles. A name that is neither a trait nor a platform is returned to whoever
+gave it, with the known ones. An agent's result can add requirements and never removes one. The
+audit log records each as `platform_requirement` with its source, file, and conditional, and
+each platform chosen as `platform_required` with the requirements it meets.
+
+There is no `--platform` pin. `run --local-only` is the one way to keep a run on the host: it is
+for working on the orchestrator itself or when no machine is reachable, and the PR body says
+that only the host was built.
+
+### 3.2 Gates on several platforms
+
+Setup, build, the red check, and the selected tests each run on the host and on every required
+platform at the same time, so a gate takes as long as its slowest platform, not the sum.
+
+A machine runs one step at a time. A task takes a machine's slot for one step (a setup, a build,
+a test run, or one helper command) and releases it when the step ends. Its build directory stays
+on the machine between steps. So while case 1's worker is thinking, case 2 can build on the same
+machine, and case 1's next step queues behind it. A step that is waiting for a slot says so in
+the task's log and thread.
+
+- **A gate passes when every platform passes.** One failing platform fails the gate.
+- **A failure goes to the fixer with its platform.** The fixer's prompt lists each failing
+  platform with its log, paths rewritten to the worktree. A platform that passed is listed as
+  passed, so the fixer knows what must keep working.
+- **After a fix, every required platform runs again**, incrementally in the directories kept
+  from the previous round. A fix for one platform's branch can break another's.
+- **A platform added mid-task is prepared then** (directory, first sync, `build.setup`), and
+  joins the gates from that point. Adding a platform does not use a fix round.
+- **The red check** runs the new test on the host and every required platform before the fix. It
+  must fail on at least one of them; for an issue reported on another platform, passing on the
+  host before the fix is expected. After the fix it must pass on all of them.
+- **Commits stay on the host.** Whatever the platforms, pre-commit and the commit run in the
+  host's worktree after the gates pass, and the push and PR follow from there.
+- **Tests are selected once** and run everywhere; a test that does not apply to a platform says
+  so through the project's own mechanism (for pdfl18, the test's `metadata.yaml`), and is
+  reported as not applicable rather than passed.
+
+### 3.3 While the agent works
+
+The worker and fixer build and run tests through `orchestrator-build --on TRAIT` (section 7),
+which runs on the platform the task already uses for that trait, or states the requirement and
+prepares a platform for it (directory, first sync, `build.setup`) before the command runs. A
+worker that finds the bug's code path is Linux-only does this as soon as it knows, so the
+machine is being set up while it reads on.
+
+The prompts change accordingly: an agent is told which platforms the task builds on, that it
+cannot verify other platforms' code on the host, and that it must use the helper for that
+instead of reasoning about it. "I could not build this on Linux" stops being a reason to block
+or a caveat in the result, because the agent can.
+
+### 3.4 When a platform cannot be built
+
+- **No configured platform has the trait**, or none of those that do has a machine that passes
+  `info`: the task is blocked with reason `missing-platform`. The findings name the requirement,
+  the code it comes from, and the machines that were tried. Another platform with the same trait
+  is tried first: `linux` falls back from one architecture to the other. The operator can fix the machine and retry, or reply "continue without NAME".
+  That reply is recorded, and the PR body lists the platform as "not built: waived by NAME".
+- **The machine drops out mid-task:** a transient failure, retried. Once retries run out the
+  platform is moved to another machine of the same platform, starting from a fresh directory; if
+  there is none, the task blocks as above.
+- **A platform is busy:** the gate waits for the machine's slot. Other platforms' results are
+  kept, not rerun, while it waits.
+
+### 3.5 What the pull request says
+
+The PR body carries one line per platform: the machine, what ran (build, red check, the tests),
+and why the platform was required. For example:
+
+```
+Built and tested on:
+- windows-x64 (host): build, 3 new tests, 217 selected tests
+- linux-armv8 (10.200.0.78): build, 2 new tests (1 not applicable), 214 selected tests
+    covers unix: DateTime.cpp, `#else` of `#ifdef _WIN32` (worker)
+- macos-armv8 (peanut): build, 2 new tests (1 not applicable), 214 selected tests
+    covers macos: AGMPrintSessionImpl.h, `AGM_SERIALIZE_PRINT_SESSIONS` (reviewer)
+Not built here, left to CI: linux-x64, macos-x64 (no code specific to them)
 ```
 
-The prompt defines the bar: the report must **state** that the problem is specific to a
-platform and **name** it. A platform that only appears in the customer's environment line, such
-as "(Schlafender, APDFL15, Win32)", doesn't meet it. That case is left to trigger (b).
+A requirement that was waived appears as "not built: waived by NAME", with its code.
 
-The orchestrator accepts the answer only if the platform, or one of its `aliases`, is
-configured, and `evidence` appears in the issue text (compared case-insensitively with
-whitespace collapsed) and mentions that platform or an alias. Otherwise the task stays local,
-and the audit log says why. Triage uses the worker's login and model, and its cost counts
-toward the task.
+### 3.6 ssh only for platforms the task needs
 
-### 3.2 Trigger (b): it can't be resolved locally, found by the worker
-
-The worker's contract gains a third status beside `completed` and `blocked`:
-
-```json
-{"status": "needs_platform",
- "platform_request": {
-   "platform": "windows-x64",
-   "evidence": "Environment: Windows Server 2022, APDFL 18.0.5, 64-bit",
-   "tried_markdown": "Built and ran SF41157 on macOS: the text is removed correctly. ..."}}
-```
-
-The worker, fixer, and red/green prompts say when to use it. The worker must have tried locally
-and failed to reproduce, or found that the behaviour depends on platform code (for example a
-Win32-only code path). The issue must name a platform the bug was seen on. `tried_markdown`
-records what was tried, for the PR body or the findings.
-
-The orchestrator applies the same checks as for triage (a configured platform, and evidence
-found in the issue that names it), and escalates at most once per task:
-
-1. It enters ESCALATING. It pins the task to a machine for the platform (section 4), prepares
-   the task directory, syncs the worktree, and runs `build.setup` there.
-2. It returns to the stage that asked (WORKING, FIXING, TEST_WRITING, or IMPLEMENTING). The
-   worker's session is resumed, the prompt says the task now runs on platform X through
-   `orchestrator-build`, and `tried_markdown` is carried forward.
-3. Escalating doesn't use up a fix round.
-
-If the checks fail, the task has already been escalated, or no machine for the platform is
-reachable, the task is blocked. The findings include what the worker tried and ask the
-reporter which platform the bug reproduces on (or say which platform has no machine).
-
-A local build or test failure alone never escalates a task. That means the change is wrong, and
-it goes through the normal fix rounds.
-
-### 3.3 Trigger (c): the operator says so
-
-`run --platform linux-armv8 KEY` skips triage and pins the task before WORKTREE.
-`resume --platform` applies only to tasks that haven't been pinned yet. `--platform local`
-disables both triggers for the run.
-
-### 3.4 No ssh otherwise
-
-A local task never opens an ssh connection. `doctor` doesn't contact the machines unless asked
-(`doctor --nodes`, or `orchestrator nodes check`), and neither does the web daemon at startup.
-A machine is first contacted when a task is pinned to it, and the pin checks it then (`info`,
-section 6).
+A run with `--local-only` never opens an ssh connection. `doctor` doesn't contact the machines
+unless asked (`doctor --nodes`, or `orchestrator nodes check`), and neither does the web daemon
+or the Slack bot at startup. A machine is first contacted when a task needs its platform, and is
+checked then (`info`, section 6).
 
 ## 4. Machines and directories
 
@@ -152,6 +256,8 @@ section 6).
 platforms:
   linux-armv8:
     aliases: [aarch64, arm64, "linux arm", "arm linux"]
+    traits: [unix, linux, armv8, 64-bit]   # what code this platform compiles: section 3.1
+    same_as_host: [linux-aarch64]      # the host's own build counts as this platform when it matches
     ssh:                               # the operator's own login, as they would type it
       user: rocky
       identity_file: ~/.ssh/engineering-dl.pem
@@ -174,6 +280,15 @@ platforms:
     # ...
 ```
 
+- **`aliases`**: other names for the platform, shown to the agents so they can recognise it in an
+  issue ("Linux 64", "Win32"). The orchestrator does not match them itself.
+- **`traits`**: what this platform is, from general to specific. A requirement is met by a
+  platform that has all of its traits. The names are the project's own; the agents are shown
+  them, so they should match how the code's conditionals divide the platforms.
+- **`same_as_host`**: host identifiers (`sys.platform` and the machine architecture, such as
+  `win32-amd64` or `darwin-arm64`). When the orchestrator host is one of them, the host's local
+  build is this platform's build, its traits are the host's, and none of its `nodes` is used. A platform may have no `nodes`
+  at all and exist only this way, which is how a Windows host covers `windows-x64` before R4.
 - **`root`** (required, absolute): every task directory lives at
   `<root>/<run id>/<issue key>/`, holding `src/` (the source) and `jobs/` (pid files), and the
   node script lives at `<root>/node.py`. On a shared login, a root inside the operator's own
@@ -215,35 +330,32 @@ The snapshot writes blobs for untracked files into the host repository's object 
 `git gc` prunes them later. `prepare` resets the task's index and `node_tree`, so a re-prepared
 directory starts from the base again.
 
-**Picking a machine.** When a task is pinned, the orchestrator picks the configured machine for
-the platform that passes `info` and has the fewest running jobs. The task keeps that machine
-until it ends. If the machine is unreachable on a later resume, the task fails as a transient
-infrastructure error. Once retries run out, `resume --repin` moves it to another machine,
-starting from a fresh directory.
+**Picking a machine.** When a platform joins a task's required set, the orchestrator picks the
+configured machine for it that passes `info` and has the fewest running and waiting steps. The task keeps
+that machine for that platform until it ends, so its build directory stays incremental. The
+choice is per platform: a task that requires three platforms holds three machines. If one is
+unreachable later, section 3.4 applies. Each platform has its own sync state (`node_tree`), since
+each machine has received a different history of syncs.
 
-## 5. What runs where once a task is remote
+## 5. What runs where
 
 | Step | Where |
 |---|---|
-| Triage, worker, fixer, reviewer (the agents themselves) | orchestrator host |
+| Worker, fixer, reviewer (the agents themselves) | orchestrator host |
 | `build.local_setup` (the local venv pre-commit needs; for pdfl18, `python3 mkenv.py`) | orchestrator host |
-| `build.setup`, `build.commands`, red check, selected tests | the task's machine |
-| The agent's own builds and tests through `orchestrator-build` | the task's machine |
-| Pre-commit, commit, review (the reviewer reads the diff), push, PR, Jira | orchestrator host |
+| `build.setup`, `build.commands`, red check, selected tests | the host and every required platform's machine, in parallel |
+| The agent's own builds and tests | the host directly; another platform through `orchestrator-build --on NAME` |
+| Pre-commit, commit, review (the reviewer reads the diff), push, PR, Jira | orchestrator host, always |
 
-A local task runs `build.local_setup` and then `build.setup` locally, as today. `build.setup`
-currently does both jobs. The PR body gains a line such as "Verified on linux-armv8
-(arm-build-02); triggered by the report: '...'".
-
-A DONE task's machine directory is removed under the same rule as its local worktree: it's kept
-with `--keep-worktrees` or in a dry run, and blocked or failed ones are always kept. Removing
-it also runs `git worktree remove` in the checkout. `orchestrator clean` removes machine
-directories older than its cutoff, but only for machines the store says it has used.
+A DONE task's machine directories are removed under the same rule as its local worktree: they
+are kept with `--keep-worktrees` or in a dry run, and blocked or failed ones are always kept.
+Removing one also runs `git worktree remove` in the checkout. `orchestrator clean` removes
+machine directories older than its cutoff, but only for machines the store says it has used.
 
 ## 6. The node script: `orchestrator-node`
 
 One file, standard library only, copied to `<root>/node.py` by `orchestrator nodes install`,
-or automatically when a task is pinned to a machine whose copy is missing or older. It runs as
+or automatically when a task first uses a machine whose copy is missing or older. It runs as
 an ordinary command over the operator's login, every word shell-quoted:
 
 ```
@@ -267,13 +379,19 @@ parse the quoted command line that starts the script.)
 
 ## 7. The agent's helper: `orchestrator-build`
 
-Staged into the agent's `PATH` next to `orchestrator-cp`, but only once the task is pinned to a
-machine:
+Staged into the agent's `PATH` next to `orchestrator-cp` for every task of a run that is not
+`--local-only`:
 
 ```
-orchestrator-build invoke -e build --config=Release
-orchestrator-build invoke -e test --config=Release --tests=SF41157
+orchestrator-build --on unix invoke -e build --config=Release
+orchestrator-build --on macos invoke -e test --config=Release --tests=SF41157
+orchestrator-build --list                   # the traits and platforms, and which this task builds on
 ```
+
+`--on` takes a trait, a combination (`linux+armv8`), or a platform name. The orchestrator runs
+the command on the platform the task already uses for it, or states the requirement, chooses a
+platform (section 3.1), and prepares it first, which the output says while it happens. The
+output names the platform and machine the command ran on.
 
 - **Transport.** The shim connects to a unix socket in the task's run directory
   (`ORCHESTRATOR_BUILD_SOCKET`). The orchestrator listens on it while that task's agent runs.
@@ -295,49 +413,44 @@ orchestrator-build invoke -e test --config=Release --tests=SF41157
 
 ## 8. Code changes
 
-- **`agents/contracts.py`.** `WorkerResult.status` gains `needs_platform`, and a
-  `PlatformRequest` model (`platform`, `evidence`, `tried_markdown`). There's also a
-  `TriageResult` contract. Both schemas pass `strict_schema()` for Codex.
-- **`agents/prompts/`.** A new `triage.md`. The worker, fixer, red, and green prompts gain the
-  rules for `needs_platform`, and a section that renders only when the task is remote (the
-  platform, the machine, `orchestrator-build`).
-- **`pipeline/task.py`.** New states TRIAGING and ESCALATING. New fields `platform`, `node`,
-  `node_tree` (the tree the machine last received), `platform_trigger` (`report`, `unresolved`,
-  or `operator`), `platform_evidence`, and `escalated_from` (the stage to return to).
-- **`pipeline/triage.py` (new).** `stage_triage`, evidence checking, and alias matching.
-- **`pipeline/stages.py` and `feature.py`.** The `needs_platform` handling, shared by every
-  stage that parses a `WorkerResult`, and `stage_escalate`. WORKTREE pins the task and, for a
-  pinned task, runs `build.local_setup` locally and `build.setup` on the machine. SETUP,
-  BUILDING, RED_CHECK, and TESTING go through `stages.run_gate`, which runs a step on the
-  task's machine when it is pinned and through `build.runner.run_step` otherwise. Local steps
-  are unchanged.
-- **`remote/client.py` (new).** `NodeClient`, one method per node-script operation, over a
-  `Transport`:
-  - `SshTransport` runs `ssh` with the operator's login and fixed options (`-T`,
-    `BatchMode=yes`, `StrictHostKeyChecking=yes`, `ServerAliveInterval`), shell-quoting the
-    remote command.
-  - `DirectTransport` runs the script as a local subprocess, for tests.
-  - A `run` holds stdin open for the job's life, and on a timeout or cancellation stops ssh and
-    then sends `cancel`.
-- **`remote/delta.py` (new).** The sync computation above: snapshot, diff, and the payload (a
-  JSON header line with the deletions, then the tar stream).
-- **`remote/builds.py` (new).** `RemoteBuilds`, one per runtime:
-  - picks a machine (fewest running jobs);
-  - prepares, syncs, runs a step, and cleans;
-  - holds each machine's `max_concurrent_builds` semaphore, shared across runs in a process;
-  - rewrites the machine's `src/` path to the local worktree in logs.
+What exists today is listed in section 13. The 2026-12-23 revision changes these:
 
-  `build/runner.py` and the local `BuildSemaphore` are untouched.
-- **`shares/`.** Staging the `orchestrator-build` shim, and the per-task socket server.
+- **`pipeline/task.py`.** `platform`, `node`, `node_tree`, and `platform_trigger` become
+  `requirements` (trait, source, file, and conditional), `platforms_required` (name to the
+  requirements it meets), and `machines` (name to host, `node_tree`,
+  and whether it is prepared and set up). A `waived_platforms` map records the operator's
+  "continue without". Loading an older checkpoint turns its single pin into a one-entry set.
+- **`agents/contracts.py`.** `WorkerResult` gains `platform_requirements` (trait, file,
+  conditional, reason), and a review finding gains optional `platform_requirements`. Both schemas pass `strict_schema()` for Codex. The
+  `needs_platform` status and the triage contract of the earlier proposal are dropped.
+- **`pipeline/platforms.py` (new).** Merging an agent's or the operator's requirements, checking
+  traits, and choosing platforms: the fewest that cover every requirement the host does not,
+  reusing the task's existing ones. Pure functions over the task, the config, and the machines'
+  queue lengths.
+- **`pipeline/stages.py` and `feature.py`.** `run_gate` fans a step out to the host and every
+  required platform with `asyncio.gather`, collects one result per platform, and fails the gate
+  on any failure. The fixer's input becomes a list of per-platform results. The red check applies
+  the rule in section 3.2.
+- **`remote/builds.py`.** `pick`, `prepare`, `sync`, and `run_step` take the platform; state is
+  kept per platform. The per-machine semaphores are unchanged: one slot per machine, taken per
+  step, and shared by every task and run in the daemon, which is the only orchestrator using
+  the machines. Moving a platform to another
+  machine replaces `resume --repin`.
+- **`agents/prompts/`.** `_platform.md` lists the host's traits, the configured platforms with
+  their traits and aliases, the ones the task already builds on, and the helper, instead of one target
+  platform. The worker, fixer, red, and green prompts gain the rules in section 3.1 for when to
+  require a platform; the reviewer prompt gains the rule for naming an unbuilt platform.
+- **`shares/`.** Staging the `orchestrator-build` shim, and the per-task socket server, with
+  `--on` and `--list`.
 - **`agents/runners/common.py`.** `ssh `, `scp `, `rsync `, and `sftp ` join
   `DEFAULT_DENY_COMMANDS`.
-- **`remote/node.py` (new, standard library only).** The node script.
-- **`config/schema.py`.** `platforms`, `build.local_setup`, and per-node `root` and `checkout`,
-  each with a description, plus the `init` example.
-- **`cli.py`.** `run/resume --platform`, `resume --repin`, `doctor --nodes`, and
-  `orchestrator nodes install|check|clean`.
-- **Web monitor.** The Agents tab gains a Platform / machine column, and shows TRIAGING and
-  ESCALATING. A Nodes tab fits the tab plan after the web monitor's W2.
+- **`config/schema.py`.** Per platform: `traits` and `same_as_host`, each with a description,
+  plus the `init` example.
+- **`cli.py`.** `run/resume --platform` is removed; `--also-on` and `--local-only` are added.
+- **`slack/commands.py` and the web Runs form.** A request may add platforms ("Fix APDFL-1234,
+  also on macos-armv8"), and a thread reply accepts "build on NAME" and "continue without NAME".
+- **`reporting/`.** The per-platform lines in the PR body and the findings (section 3.5).
+- **Web monitor.** The Agents tab shows each task's platforms and, per gate, which have passed.
 
 ## 9. Security
 
@@ -368,20 +481,36 @@ orchestrator-build invoke -e test --config=Release --tests=SF41157
   on the host. What a build needs there (a Conan remote login, GitHub read access for the
   checkout) is whatever the operator's login already has, and `nodes check` reports what it
   can see.
-- **The evidence check** (section 3) means a worker can't send a task to a machine on a guess.
-  It has to point at a sentence in the issue.
+- **An agent can cause builds only on configured platforms.** A trait or platform name in an agent's
+  result or in `orchestrator-build --on` is resolved against the configuration, and each machine's
+  `max_concurrent_builds` bounds what a task can occupy. An agent cannot name a host, only a
+  platform. Because an agent can add a platform but never remove one, a prompt-injected issue can
+  waste machine time but cannot get code past a platform's build.
 - **Tar extraction is strict** (section 6), because the stream contains files the agent chose.
-- **Audit.** Triage results, escalations, pins, syncs (file count, bytes), remote commands,
+- **Audit.** Each platform added to a task (source and reason), each machine chosen, waivers,
+  syncs (file count, bytes), remote commands,
   cancels, and cleans are recorded in the run's `audit.jsonl` with the machine's name.
 
 ## 10. Tests
 
-- **Triage and escalation.** A fake worker returns `needs_platform` and fake triage results.
-  The tests cover: accepted when the evidence is in the issue and names a configured platform;
-  refused when the quote is invented, the platform unknown, or the platform only appears in an
-  environment line during triage; refused when the task was already escalated. They check that
-  escalating doesn't use a fix round, and that `--platform` skips triage. A local task never
-  contacts a machine.
+- **Requirements and the choice of platforms.** Unit tests over `pipeline/platforms.py`: a helper
+  call, a worker's result, a reviewer's finding, and the operator each add a requirement with the
+  right source; nothing removes one. `linux` is met by either Linux platform and builds on one;
+  `linux` then `unix` stays on that one; `linux+armv8` picks the ARM one; a requirement the
+  host's traits meet (`same_as_host`) adds no platform; the shorter queue breaks a tie; a trait
+  nothing has blocks as `missing-platform`. A task whose agents state nothing, and a
+  `--local-only` run, never contact a machine.
+- **Taking turns.** Two tasks that require the same single-slot machine: their steps never
+  overlap there, the second task's step starts when the first's ends rather than when the first
+  task ends, and each keeps its own directory.
+- **Gates on several platforms.** The fake-agent pipeline runs with two "remote" platforms
+  reached through `DirectTransport`. The tests cover: every gate ran in both machine directories
+  and locally; one platform failing sends that platform's log to the fixer and reruns all of
+  them; a platform added by the fixer's result is prepared and joins without using a fix round;
+  a red check that fails on a required platform and passes on the host is accepted, and the
+  commit still happens in the host's worktree; an unreachable platform blocks the
+  task as `missing-platform`, and "continue without" lets it finish with the waiver in the PR
+  body.
 - **The node script without ssh.** `DirectTransport` runs `node.py` directly as a subprocess,
   with the same command line ssh would carry, against a temporary root and a temporary checkout
   (a clone of the test repository). That covers prepare with and without a checkout, a first
@@ -400,9 +529,10 @@ orchestrator-build invoke -e test --config=Release --tests=SF41157
 
 | # | Scope | Exit criterion |
 |---|---|---|
-| R0 | Contracts (`needs_platform`, triage), TRIAGING and ESCALATING states, the evidence check, `--platform`, `platforms` config, `build.local_setup`, `stages.run_gate` with local steps only | Behaviour is unchanged for tasks that stay local. With a fake remote platform, triage and escalation pin tasks correctly, and invented evidence is refused |
+| R0 | `platforms` config, `build.local_setup`, `stages.run_gate` (done, with a single `--platform` pin; the triage and escalation parts of the original R0 are dropped) | Behaviour is unchanged for tasks that stay local |
 | R1 | `node.py`, `NodeClient` over ssh, the git-based sync, root and checkout handling, `nodes install/check/clean`, remote setup, build, red check, and test gates on Linux x86_64 and armv8 | A real Linux-only bug whose report says so goes through a dry run with every gate on the machine. Cancelling mid-build leaves no process there |
-| R2 | The `orchestrator-build` helper and socket server, remote-task prompts, the deny list, path rewriting, the share consistency wait | A worker that can't reproduce a bug locally escalates, then reproduces and fixes it through the helper |
+| P1 | `traits` and `same_as_host`; requirements from the worker's and fixer's `platform_requirements`, a review finding, and the operator (`--also-on`, Slack and web); the choice of the fewest platforms; per-platform machine state and gates fanned out to them; the prompts' rules for finding requirements in the code; the red-check rule; `missing-platform` and waivers; per-platform lines in the PR body; `--platform` removed | A change with a Windows branch and a `#ifndef _WIN32` branch, started from Slack on a Windows host, builds and tests on the host and on exactly one non-Windows machine before its PR opens, because the worker named `unix` from the code, and the PR body says so. A change to shared code contacts no machine. Two tasks take turns on one machine |
+| P2 | The `orchestrator-build --on` helper and socket server, the deny list, path rewriting, the share consistency wait | A worker given an issue reported on "Linux 64", whose code path is Linux-only, reproduces it on a Linux machine of either architecture through the helper while it investigates, fixes it there, and the commit is made on the host |
 | R3 | AIX | An AIX bug goes through a dry run end to end |
 | R4 | Windows: OpenSSH Server, the node script's process handling through job objects, PowerShell or cmd build commands | A Win32 bug goes through a dry run end to end |
 
@@ -410,16 +540,36 @@ orchestrator-build invoke -e test --config=Release --tests=SF41157
 
 - **Which platform first after Linux.** AIX (R3) comes before Windows (R4) because it needs no
   new process handling. If Win32 bugs are more common, swap them.
-- **Extra platforms for an agent.** Whether a remote task may also build on a second platform
-  (for example "confirm this doesn't break Linux"), or whether that is always left to CI. The
-  plan currently leaves it to CI.
+- **Platforms with no machine configured.** `linux-x64` has machines available (`cougar`, `remus`,
+  and `rea`) that are not configured yet, by decision on 2026-12-23. Until they are, `linux` and `unix`
+  are met by `linux-armv8`, and only code specific to x86_64 Linux would block and need a waiver. `windows-x64` exists only as the host,
+  through `same_as_host`, so an orchestrator on a Mac or Linux host cannot build it before R4.
+  ReleaseTSan runs need a Linux machine; whether `linux-armv8` can run them is unchecked.
+- **An agent that states too little.** With the agent as the only automatic source, a worker
+  that misses a conditional ships unbuilt code to CI, which is the case this revision exists to
+  prevent. The reviewer is the check on that; whether it is enough will show in use.
+- **The trait vocabulary.** The traits must match how the code divides platforms (`unix`, `linux`,
+  `macos`, `aix`, `windows`, `armv8`, `x64`, `32-bit`, ...). pdfl18's own macros and directory
+  names should be surveyed before the list is fixed in `configs/`.
+- **Runtime-only differences.** Code the host compiles but that behaves differently elsewhere
+  (byte order, a system library's behaviour) has no conditional to find. The agent can still
+  state a requirement for it with its reason; the prompt does not ask it to hunt for these.
+- **More than one step per machine.** One at a time for now. Raising `max_concurrent_builds` on a
+  machine with spare cores is a configuration change, not a design change.
 - **Checkout upkeep.** Whether the orchestrator should ever advance a checkout (for example
   `git fetch` on a schedule) or leave that entirely to whoever maintains the machine. The plan
   fetches only when a task's base commit is missing.
 
 ## 13. Implementation status
 
-Implemented on 2026-10-08: the core of R1, driven by trigger (c) only. `run --platform NAME` (and
+**The 2026-12-23 revision (sections 1 to 3, 5, 8) is not implemented.** What follows describes the
+code as it is: a task is pinned to one platform by `run --platform`, nothing else selects a
+platform, and a run started from Slack or the web page always builds on the host alone. That is
+how APDFL-7027, run from Slack on a Windows host on 2026-12-23, came to change Unix and macOS
+code that was never compiled. The machines, the node script, sync, and per-machine limits carry
+over unchanged; the pin, `--platform`, and the single-platform prompts are what P1 replaces.
+
+Implemented on 2026-10-08: the core of R1, driven by the operator only. `run --platform NAME` (and
 `resume --platform` for tasks not yet pinned) pins every new task of the run to a machine of that
 platform, and its setup, build, red check, and test gates run there.
 
@@ -503,10 +653,12 @@ Where the implementation goes beyond the sections above:
 
 Not done yet:
 
-- Triggers (a) and (b): TRIAGING, `needs_platform`, and ESCALATING.
-- R2: the agent's `orchestrator-build` helper, the deny list, and the share consistency wait. The
-  worker can't build on the machine while it investigates; only the orchestrator's gates run there.
-- `resume --repin`, a platform choice on the web page's Runs form, a Platform column on the
-  Agents tab, and `orchestrator clean` reaching the machines.
+- P1: required platforms and gates on several platforms (the 2026-12-23 revision).
+- P2 (R2 in the earlier numbering): the agent's `orchestrator-build --on` helper, the deny list,
+  and the share consistency wait.
+  The worker can't build on a machine while it investigates; only the orchestrator's gates run
+  there.
+- Platforms on the web page's Runs form and Agents tab, and `orchestrator clean` reaching the
+  machines.
 - Reading the operation from `SSH_ORIGINAL_COMMAND`, for an operator who restricts their key
   with `command=` (section 9).
