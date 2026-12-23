@@ -120,7 +120,7 @@ async def run_task(rt: Runtime, spec: TaskSpec, task: TaskState) -> TaskState:
             from pathlib import Path
 
             await rt.worktrees.remove(Path(task.worktree_path))
-        if task.node:
+        if task.machines:
             await rt.remote.clean(rt, task)
     return task
 

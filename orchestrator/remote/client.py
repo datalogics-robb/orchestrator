@@ -78,6 +78,7 @@ class Transport(Protocol):
 class SshTransport:
     def _ssh(self, machine: Machine) -> list[str]:
         ssh = machine.cfg.ssh
+        assert ssh is not None  # the schema requires it of a platform with nodes
         argv = [
             "ssh",
             "-T",

@@ -251,14 +251,13 @@ class BuildConfig(StrictModel):
 
     setup: list[Command] = Field(
         [],
-        description="Commands run once per new worktree, e.g. python mkenv.py. A task pinned to a build machine "
-        "runs them on that machine.",
+        description="Commands run once per new worktree, e.g. python mkenv.py. They run in the local worktree, "
+        "and again on each build machine a task comes to need.",
     )
     local_setup: list[Command] = Field(
         [],
-        description="Commands run in the local worktree of a task pinned to a build machine, for what the "
-        "orchestrator host itself needs (for pdfl18, the venv pre-commit runs from). A local task runs only "
-        "`setup`, which should cover them.",
+        description="No longer used: the host always runs `setup`, which covers what the host needs. Accepted so "
+        "existing configs still load.",
     )
     commands: list[Command] = Field(
         [], description="Build commands run after the worker finishes and after each fix."
@@ -476,6 +475,7 @@ def _remote_path(value: str | None, where: str) -> None:
         raise ValueError(f"{where}: {value!r} must be an absolute path on the build machine")
 
 
+_TRAIT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _MOUNT_URL = re.compile(r"^(smb|afp|nfs)://([^/:@\s]+@)?[^/:@\s]+(:\d+)?/[^\s]+$")
 
 
@@ -504,12 +504,31 @@ class NodeConfig(StrictModel):
 
 
 class PlatformConfig(StrictModel):
-    """A platform tasks can be pinned to (`run --platform NAME`), and its build machines."""
+    """A platform the product builds on: what code it compiles (`traits`) and its build machines."""
 
     aliases: list[str] = Field(
-        [], description="Other names the platform goes by in bug reports, e.g. aarch64."
+        [],
+        description="Other names the platform goes by in bug reports, e.g. aarch64. The agents are shown them "
+        "so they recognise the platform in an issue; the orchestrator does not match them itself.",
     )
-    ssh: SshConfig = Field(description="Login for every machine of this platform.")
+    traits: list[str] = Field(
+        [],
+        description="What this platform is, from general to specific, e.g. [unix, linux, armv8, 64-bit]. An "
+        "agent states the platform-specific code a change touches as traits, and a platform that has all of a "
+        "requirement's traits can build it: code that is only `linux`-specific builds on any platform listing "
+        "`linux`. Use the names the code's own conditionals divide platforms by. The platform's own name always "
+        "counts as one of its traits.",
+    )
+    same_as_host: list[str] = Field(
+        [],
+        description="Host identifiers (`sys.platform` and the lower-cased machine architecture, e.g. win32-amd64, "
+        "darwin-arm64, linux-x86_64). When the orchestrator runs on one of them, its own local build is this "
+        "platform's build: the platform's traits are covered without contacting a machine. A platform may list "
+        "this and no `nodes`.",
+    )
+    ssh: SshConfig | None = Field(
+        None, description="Login for every machine of this platform. Required when it has `nodes`."
+    )
     root: str | None = Field(
         None,
         description="Absolute directory on each machine for task directories (`<root>/<run>/<key>/src`) and the "
@@ -539,17 +558,26 @@ class PlatformConfig(StrictModel):
     mounts: dict[str, str] = Field(
         {},
         description="Network shares every machine of the platform must have mounted, as mount point to share "
-        "URL, e.g. {/Volumes/raid: smb://server/raid}. They are checked when a task is pinned and before each "
+        "URL, e.g. {/Volumes/raid: smb://server/raid}. They are checked when a task first builds there and before each "
         "of its steps. A macOS machine mounts a missing one through Finder, with the password saved in the "
         "login's keychain, which needs that login's desktop session; any other machine with one missing fails "
         "the task. The URL may name a user but never a password.",
     )
-    nodes: list[NodeConfig] = Field(min_length=1, description="The platform's build machines.")
+    nodes: list[NodeConfig] = Field(
+        [], description="The platform's build machines. May be empty only with `same_as_host`."
+    )
 
     @model_validator(mode="after")
     def _paths(self) -> PlatformConfig:
         _remote_path(self.root, "root")
         _remote_path(self.checkout, "checkout")
+        if self.nodes and self.ssh is None:
+            raise ValueError("ssh: required for a platform with nodes")
+        if not self.nodes and not self.same_as_host:
+            raise ValueError("nodes: a platform needs at least one build machine, or same_as_host")
+        for trait in self.traits:
+            if not _TRAIT.match(trait):
+                raise ValueError(f"traits: {trait!r} must be letters, digits, '.', '_' or '-'")
         for path, url in self.mounts.items():
             _remote_path(path, "mounts")
             if not _MOUNT_URL.match(url):

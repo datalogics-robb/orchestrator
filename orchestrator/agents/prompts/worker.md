@@ -1,6 +1,6 @@
 # Task: {{ issue.key }} — {{ issue.summary }}
 
-You are working in the git worktree at `{{ worktree }}`, on a branch created from `origin/{{ base_branch }}`. Your job is to implement this Jira issue or explain precisely why it cannot be done.
+You are working in the git worktree at `{{ worktree }}`, on a branch created from `{{ remote }}/{{ base_branch }}`. Your job is to implement this Jira issue or explain precisely why it cannot be done.
 
 ## Read first
 
@@ -80,6 +80,9 @@ Reply with only a JSON object. If the work is complete:
   "status": "completed",
   "summary": "one paragraph that will become the pull request description",
   "changed_paths": ["relative/paths/you/changed"],
+{% if platforms %}
+  "platform_requirements": [{"trait": "linux", "path": "src/file.cpp", "conditional": "#ifdef __linux__", "reason": "why this host does not build it"}],
+{% endif %}
   "tests_selected": ["exact test commands you ran"],
   "test_rationale": "why these tests cover the change",
   "copied_files": [{"from": "share:relative/path", "to": "share:relative/path"}]

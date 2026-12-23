@@ -1,6 +1,6 @@
 # Red phase{% if task.round %} (attempt {{ task.round + 1 }}){% endif %}: {{ issue.key }} — {{ issue.summary }}
 
-You are in the git worktree at `{{ worktree }}`, on a branch from `origin/{{ base_branch }}`. The specification for this feature has been **approved**; it is in `.orchestrator/context/spec.md`{% if decisions %}, and the approver's binding decisions are in `.orchestrator/context/decisions.md`{% endif %}. The issue and its context are under `.orchestrator/context/` as well.
+You are in the git worktree at `{{ worktree }}`, on a branch from `{{ remote }}/{{ base_branch }}`. The specification for this feature has been **approved**; it is in `.orchestrator/context/spec.md`{% if decisions %}, and the approver's binding decisions are in `.orchestrator/context/decisions.md`{% endif %}. The issue and its context are under `.orchestrator/context/` as well.
 
 {% if resumed %}
 You are continuing your earlier session in this worktree.
@@ -62,6 +62,9 @@ Only a JSON object in the standard worker contract. `summary` describes the test
   "status": "completed",
   "summary": "...",
   "changed_paths": ["..."],
+{% if platforms %}
+  "platform_requirements": [{"trait": "linux", "path": "src/file.cpp", "conditional": "#ifdef __linux__", "reason": "why this host does not build it"}],
+{% endif %}
   "tests_selected": ["exact commands"],
   "test_rationale": "which criteria each test proves and why they fail now",
   "copied_files": [{"from": "share:path", "to": "share:path"}]

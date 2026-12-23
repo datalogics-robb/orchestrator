@@ -1,6 +1,6 @@
 # Review: {{ issue.key }} — {{ issue.summary }}
 
-Review the change on branch `{{ task.branch }}` against `origin/{{ base_branch }}`{% if round %} (fix round {{ round }}){% endif %}. You are in a read-only checkout at `{{ cwd }}`.
+Review the change on branch `{{ task.branch }}` against `{{ remote }}/{{ base_branch }}`{% if round %} (fix round {{ round }}){% endif %}. You are in a read-only checkout at `{{ cwd }}`.
 
 ## The issue
 
@@ -33,10 +33,16 @@ If you believe the specification itself is incomplete or wrong, say so as a find
 
 Changed paths: {% for p in worker.changed_paths %}`{{ p }}`{% if not loop.last %}, {% endif %}{% else %}(none listed){% endfor %}
 
-{% if platform %}
-The orchestrator ran every gate on a `{{ platform }}` build machine{% if task.node %} (`{{ task.node }}`){% endif %}, not on the host the author works on: the setup, the build{% if build.commands %} ({% for c in build.commands %}`{{ c | join(' ') }}`{% if not loop.last %}, {% endif %}{% endfor %}){% endif %}, and the tests below. All of them passed there. The author can only build and test on the host, so where the author's report or test rationale says something could not be built or run on `{{ platform }}`, these gate results are the `{{ platform }}` evidence: do not ask for a `{{ platform }}` build or test run that is listed here.
+{% if platforms and platforms.required %}
+The orchestrator ran the setup, the build{% if build.commands %} ({% for c in build.commands %}`{{ c | join(' ') }}`{% if not loop.last %}, {% endif %}{% endfor %}){% endif %}, and the tests below on the author's host (`{{ platforms.host }}`) and on these build machines, and all of them passed on each:
 
-Tests the orchestrator ran on `{{ platform }}`, all passing:
+{% for name, machine in platforms.required.items() %}
+- `{{ name }}` (`{{ machine }}`)
+{% endfor %}
+
+The author can only build and test on the host, so where the author's report or test rationale says something could not be built or run on one of those platforms, these gate results are the evidence: do not ask for a build or test run that is listed here.
+
+Tests the orchestrator ran there and on the host, all passing:
 {% else %}
 Tests the orchestrator ran, all passing:
 {% endif %}
@@ -60,7 +66,7 @@ Files the author copied onto network shares (confirm they landed where the issue
 ## The diff
 
 {% if diff_truncated %}
-The diff is large; read it from `{{ diff_path }}` or run `git diff origin/{{ base_branch }}`.
+The diff is large; read it from `{{ diff_path }}` or run `git diff {{ base_ref }}`.
 {% else %}
 ```diff
 {{ diff }}
@@ -86,10 +92,14 @@ Only a JSON object:
   "findings": [
     {"severity": "blocking | major | minor | nit", "path": "file or null", "line": 42,
      "title": "short title", "detail": "what is wrong and why", "suggested_fix": "how to fix it",
-     "spec_gap": false}
+     {% if platforms %}"requires_platforms": [], {% endif %}"spec_gap": false}
   ],
   "summary_markdown": "two or three sentences for the pull request body"
 }
 ```
+{% if platforms %}
+
+**Platform-specific code.** The author's host{% if platforms.host != "host" %} is `{{ platforms.host }}` and{% endif %} compiles code for: {% for t in platforms.host_traits %}`{{ t }}`{% if not loop.last %}, {% endif %}{% else %}(not stated){% endfor %}. The platforms that can be built on are: {% for p in platforms.configured %}`{{ p.name }}` ({{ p.traits | join(', ') }}){% if not loop.last %}; {% endif %}{% endfor %}. {% if platforms.requirements %}Requirements already stated: {% for r in platforms.requirements %}{{ r }}{% if not loop.last %}; {% endif %}{% endfor %}. {% endif %}If the change touches code that neither the host nor a machine listed above compiled (code under a conditional, in a platform directory, or in a per-platform build file for another platform), raise a `major` finding and put the trait of that code in its `requires_platforms`, as general as the code allows (`linux`, not one architecture, unless the code is architecture-specific). The orchestrator then builds and tests there. Do not ask for platforms whose code the change does not touch: CI builds the full matrix afterwards.
+{% endif %}
 
 Use `request_changes` only when there is at least one `blocking` or `major` finding that is not a spec gap.

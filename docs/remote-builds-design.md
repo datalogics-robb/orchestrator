@@ -169,8 +169,8 @@ audit log records each as `platform_requirement` with its source, file, and cond
 each platform chosen as `platform_required` with the requirements it meets.
 
 There is no `--platform` pin. `run --local-only` is the one way to keep a run on the host: it is
-for working on the orchestrator itself or when no machine is reachable, and the PR body says
-that only the host was built.
+for working on the orchestrator itself or when no machine is reachable. The agents are then not
+asked for requirements at all.
 
 ### 3.2 Gates on several platforms
 
@@ -562,12 +562,48 @@ What exists today is listed in section 13. The 2026-12-23 revision changes these
 
 ## 13. Implementation status
 
-**The 2026-12-23 revision (sections 1 to 3, 5, 8) is not implemented.** What follows describes the
-code as it is: a task is pinned to one platform by `run --platform`, nothing else selects a
-platform, and a run started from Slack or the web page always builds on the host alone. That is
-how APDFL-7027, run from Slack on a Windows host on 2026-12-23, came to change Unix and macOS
-code that was never compiled. The machines, the node script, sync, and per-machine limits carry
-over unchanged; the pin, `--platform`, and the single-platform prompts are what P1 replaces.
+**P1 of the 2026-12-23 revision is implemented** (2026-12-23), replacing the pin described further
+down, which is kept as the record of R1. Before it, a task was pinned to one platform by
+`run --platform` and a run started from Slack or the web page always built on the host alone;
+that is how APDFL-7027, run from Slack on a Windows host, came to change Unix and macOS code that
+was never compiled.
+
+What P1 does:
+
+- `platforms.<name>.traits` and `same_as_host`; a platform may have no `nodes` when it is only
+  ever the host. The checked-in configs give the three machine platforms their traits and add
+  `windows-x64` as a host-only platform.
+- `pipeline/platforms.py`: requirements, waivers, and the choice of the fewest platforms.
+- `WorkerResult.platform_requirements` and a review finding's `requires_platforms`; the worker,
+  fixer, red, green, and reviewer prompts carry the rules of section 3.1.
+- `stages.run_gate` runs each gate on the host and on every required platform at once and
+  returns one result per platform; `ensure_platforms` gives a newly required platform a machine,
+  a directory, and `build.setup`. A review that names unbuilt code sends the task back to the
+  build gate without using a fix round.
+- `remote/builds.py` keeps a machine and a sync state per platform, and a step holds the
+  machine's slot from its first command to its last.
+- `missing-platform`, with a fallback to another platform that has the trait; "continue without
+  NAME" and "build on NAME" as instructions to the task; `run`/`resume --also-on` and
+  `--local-only`; `--platform` is gone. The PR body lists what was built where.
+- `build.local_setup` is no longer used: the host always runs `build.setup`.
+
+Where P1 differs from sections 3 and 8:
+
+- **A requirement is never refused as unknown.** A trait no configured platform has is a
+  requirement nothing can build, and blocks the task like any other; only `--also-on` checks its
+  argument against the configuration.
+- **The red check has no per-platform rule yet.** The tests must fail somewhere, which the
+  combined result already expresses; it does not check which platform they failed on.
+- **Tests that do not apply to a platform** are whatever the project's test runner reports;
+  nothing marks them "not applicable" in the PR body.
+- **A machine that drops out mid-task** fails the task as a transient error and is retried on the
+  same machine; moving the platform to another machine is not built.
+- **Not from a Slack request or the web form.** A platform can be added in a task's thread
+  ("build on NAME"), not in the message that starts the run.
+
+Checked with scripted machines on Windows (`tests/test_platforms.py`). The tests that drive the
+real node script (`tests/test_remote.py`) need POSIX and were updated but not run on the Windows
+host where P1 was written, and no task has yet built on two platforms for real.
 
 Implemented on 2026-10-08: the core of R1, driven by the operator only. `run --platform NAME` (and
 `resume --platform` for tasks not yet pinned) pins every new task of the run to a machine of that
@@ -653,7 +689,7 @@ Where the implementation goes beyond the sections above:
 
 Not done yet:
 
-- P1: required platforms and gates on several platforms (the 2026-12-23 revision).
+- The parts of P1 listed above as differing from the design.
 - P2 (R2 in the earlier numbering): the agent's `orchestrator-build --on` helper, the deny list,
   and the share consistency wait.
   The worker can't build on a machine while it investigates; only the orchestrator's gates run

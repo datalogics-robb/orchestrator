@@ -1,6 +1,6 @@
 # Specify: {{ issue.key }} — {{ issue.summary }}
 
-This issue is being handled as a **feature**. Before any code is written, you produce a specification a person will approve: what the change does, what it exposes, and the tests that will prove it. You are in the git worktree at `{{ worktree }}`, on a branch from `origin/{{ base_branch }}`. Read the code as much as you need; **do not modify any file** in this phase.
+This issue is being handled as a **feature**. Before any code is written, you produce a specification a person will approve: what the change does, what it exposes, and the tests that will prove it. You are in the git worktree at `{{ worktree }}`, on a branch from `{{ remote }}/{{ base_branch }}`. Read the code as much as you need; **do not modify any file** in this phase.
 
 ## Read first
 

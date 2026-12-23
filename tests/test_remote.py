@@ -1,4 +1,4 @@
-"""Remote builds without ssh: the node script, the sync delta, and the pipeline pinned to a platform.
+"""Remote builds without ssh: the node script, the sync delta, and the pipeline building on a platform.
 
 `DirectTransport` runs the node script as a local subprocess against a temporary root, and a clone
 of the test repository stands in for the machine's checkout.
@@ -371,18 +371,19 @@ async def test_a_share_that_cannot_be_mounted_fails_the_task_before_anything_run
 # --- the pipeline on a platform -----------------------------------------------------------------
 
 
-def _remote_config(
-    config_dict: dict, tmp_path: Path, checkout: Path | None, *, needs_flag: bool = True
-) -> Path:
+BUILT = "import os; os.makedirs('.orchestrator', exist_ok=True); " + (
+    "open('.orchestrator/built-' + os.environ.get('REMOTE_FLAG', 'here'), 'w').close()"
+)
+"""A build command that leaves a marker saying whether it ran with the platform's environment."""
+
+
+def _remote_config(config_dict: dict, tmp_path: Path, checkout: Path | None) -> Path:
     raw = dict(config_dict)
-    flag_check = "import os; assert os.environ['REMOTE_FLAG'] == 'on'" if needs_flag else "pass"
     raw["build"] = {
         **raw["build"],
-        "local_setup": raw["build"]["setup"],  # the fake pre-commit venv the host's commit gate needs
-        "setup": [f"{fakes.PYQ} -c \"open('remote-setup-ran', 'w').write('yes')\""]
-        if needs_flag
-        else raw["build"]["setup"],  # a local task runs only setup, which must cover local_setup
-        "commands": [f'{fakes.PYQ} -c "{flag_check}"'],
+        # the fake pre-commit venv the host's commit gate needs, and a marker of where setup ran
+        "setup": [*raw["build"]["setup"], f"{fakes.PYQ} -c \"open('setup-ran', 'w').write('yes')\""],
+        "commands": [f'{fakes.PYQ} -c "{BUILT}"'],
     }
     raw["platforms"] = {"armtest": _platform(tmp_path, checkout)}
     path = tmp_path / "remote.yaml"
@@ -391,9 +392,18 @@ def _remote_config(
 
 
 async def _remote_run(path: Path, keys: list[str], *, platform: str | None, dry_run: bool = True):
+    """Run the keys; `platform` is what the operator adds with --also-on, and `local` is --local-only."""
     tracker = fakes.FakeTracker({k: fakes.issue(k) for k in keys})
     cfg = load_config(path)
-    rt = build_runtime(cfg, path, dry_run=dry_run, keep_worktrees=dry_run, tracker=tracker, platform=platform)
+    rt = build_runtime(
+        cfg,
+        path,
+        dry_run=dry_run,
+        keep_worktrees=dry_run,
+        tracker=tracker,
+        also_on=(platform,) if platform and platform != "local" else (),
+        local_only=platform == "local",
+    )
     rt.remote = RemoteBuilds(cfg, DirectTransport())
     rt.store.create_run(rt.run_id, path, keys, dry_run)
     results = await run_all(rt, await ExplicitKeys(tracker, keys).tasks())
@@ -403,22 +413,25 @@ async def _remote_run(path: Path, keys: list[str], *, platform: str | None, dry_
 
 @pytest.mark.usefixtures("fake_runners")
 @posix_node
-async def test_a_pinned_task_runs_its_gates_on_the_machine(
+async def test_a_required_platform_runs_every_gate_on_its_machine_as_well_as_here(
     config_dict: dict, machine_checkout: Path, tmp_path: Path
 ) -> None:
     path = _remote_config(config_dict, tmp_path, machine_checkout)
     rt, results, events = await _remote_run(path, ["PROJ-1"], platform="armtest")
     task = results[0]
     assert task.state == "DONE", task.error
-    assert task.platform == "armtest" and task.node == "arm-1" and task.platform_trigger == "operator"
+    assert task.platforms_required == {"armtest": ["armtest"]} and task.machines["armtest"]["host"] == "arm-1"
     src = tmp_path / "machine-root" / rt.run_id / "PROJ-1" / "src"
     wt = Path(task.worktree_path)
-    # setup ran there and not here; the agent's change was synced; the commit gate ran here
-    assert (src / "remote-setup-ran").exists() and not (wt / "remote-setup-ran").exists()
+    # setup and the build ran in both places, the machine's with the platform's environment
+    assert (src / "setup-ran").exists() and (wt / "setup-ran").exists()
+    assert (src / ".orchestrator" / "built-on").exists() and (wt / ".orchestrator" / "built-here").exists()
+    assert not (src / ".orchestrator" / "built-here").exists()
+    # the agent's change was synced, and the commit was made here
     assert (src / "agent_change.txt").read_text() == (wt / "agent_change.txt").read_text()
-    assert (wt / "python-env-fake").exists() and not (src / "python-env-fake").exists()
+    assert task.commit_sha and _git("rev-parse", "HEAD", cwd=wt) == task.commit_sha
     names = [e["event"] for e in events]
-    assert names.index("pinned") < names.index("node_prepare") < names.index("node_sync")
+    assert names.index("platform_required") < names.index("node_prepare") < names.index("node_sync")
     commands = [e for e in events if e["event"] == "remote_command"]
     assert {e["machine"] for e in commands} == {"arm-1"} and all(e["exit_code"] == 0 for e in commands)
     assert any("REMOTE_FLAG" in " ".join(e["argv"]) for e in commands)  # the build
@@ -469,32 +482,32 @@ async def test_a_failing_remote_build_becomes_a_fix_round_with_local_paths(
     fix_prompt = fakes.CALLS["worker"][1].prompt
     assert f"{task.worktree_path}/agent_change.txt is wrong" in fix_prompt
     assert "machine-root" not in fix_prompt
-    # both the worker and the fixer are told their gates run on the platform, not here
-    assert all("Target platform: armtest" in c.prompt for c in fakes.CALLS["worker"])
-    # and the reviewer is told the passing gates are the platform's results
+    assert "=== on armtest (arm-1) ===" in fix_prompt
+    # both the worker and the fixer are told which platforms there are and how to require one
+    assert all("## Platforms" in c.prompt and "`armtest`" in c.prompt for c in fakes.CALLS["worker"])
+    # and the reviewer is told the passing gates include the platform's results
     review_prompt = fakes.CALLS["reviewer"][-1].prompt
-    assert "Tests the orchestrator ran on `armtest`" in review_prompt and task.node in review_prompt
+    assert "- `armtest` (`arm-1`)" in review_prompt
 
 
 @pytest.mark.usefixtures("fake_runners")
 async def test_without_a_platform_nothing_is_contacted(config_dict: dict, tmp_path: Path) -> None:
-    path = _remote_config(config_dict, tmp_path, None, needs_flag=False)
+    path = _remote_config(config_dict, tmp_path, None)
     for platform in (None, "local"):
         rt, results, events = await _remote_run(path, ["PROJ-1"], platform=platform)
-        assert results[0].state == "DONE" and results[0].node is None
-        assert not any(e["event"].startswith(("node_", "pinned", "remote_")) for e in events)
-    assert not any("Target platform" in c.prompt for c in fakes.CALLS["worker"])
-    assert not any("build machine" in c.prompt for c in fakes.CALLS["reviewer"])
+        assert results[0].state == "DONE" and results[0].machines == {}
+        assert not any(e["event"].startswith(("node_", "platform_", "remote_")) for e in events)
+    assert not any("build machines" in c.prompt for c in fakes.CALLS["reviewer"])
     assert not (tmp_path / "machine-root").exists()
 
 
 @pytest.mark.usefixtures("fake_runners")
 @posix_node
-async def test_an_unreachable_platform_fails_the_task(config_dict: dict, tmp_path: Path) -> None:
+async def test_an_unreachable_platform_blocks_the_task(config_dict: dict, tmp_path: Path) -> None:
     raw = yaml.safe_load(_remote_config(config_dict, tmp_path, tmp_path / "no-such-checkout").read_text())
     path = tmp_path / "remote.yaml"
     path.write_text(yaml.safe_dump(raw))
     rt, results, _ = await _remote_run(path, ["PROJ-1"], platform="armtest")
-    assert results[0].state == "FAILED"
-    assert "no build machine for armtest is usable" in results[0].error
-    assert "checkout" in results[0].error
+    assert results[0].state == "BLOCKED"
+    findings = Path(results[0].findings_path).read_text()
+    assert "no build machine for armtest is usable" in findings and "checkout" in findings

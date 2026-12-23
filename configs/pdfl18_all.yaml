@@ -46,8 +46,6 @@ build:
   setup:
     - python3 mkenv.py                   # creates the worktree's own venv with invoke, conan, cmake
     - invoke -e bootstrap -u --config=Release
-  local_setup:                           # a task on a build machine still needs the local venv pre-commit uses
-    - python3 mkenv.py
   commands:
     - invoke -e build --config=Release
   timeout_minutes: 180
@@ -126,9 +124,31 @@ workflows:
 # Build machines for `run --platform linux-armv8`: setup, build, red check, and tests run there over
 # ssh while the agents stay on this host. They are also the apdfl-armv8-rocky9 Jenkins agents, so
 # the orchestrator runs one command at a time on each. The login is the shared engineering account.
-platforms:
+platforms:                            # where platform-specific code is built: this host, and machines over ssh
+  windows-x64:                          # no machines yet: built only when the orchestrator runs on Windows
+    aliases: [windows, win64, "windows 64"]
+    traits: [windows, x64, 64-bit]
+    same_as_host: [win32-amd64]
+
+  linux-x64:
+    aliases: ["linux 64", "linux x86_64", "linux x64", x86_64]
+    traits: [unix, linux, x64, 64-bit]   # what code it compiles; an agent asks for the code's trait
+    same_as_host: [linux-x86_64]
+    ssh:
+      user: devauto
+    root: /devlocal/devauto/robb/orchestrator
+    # no checkout: the first sync sends every file
+    max_concurrent_builds: 1
+    env:
+      PIP_CONFIG_FILE: /dev/null
+    nodes:
+      - host: cougar
+      - host: rea
+
   linux-armv8:
     aliases: [aarch64, arm64, armv8, "linux arm", "arm linux"]
+    traits: [unix, linux, armv8, 64-bit]   # what code it compiles; an agent asks for the code's trait
+    same_as_host: [linux-aarch64]
     ssh:
       user: rocky
       identity_file: ~/.ssh/engineering-dl.pem
@@ -144,6 +164,8 @@ platforms:
   # only the system PATH (Python 3.9), so env repeats what the Jenkins node definitions set.
   macos-armv8:
     aliases: [macos, "mac arm", "apple silicon", darwin]
+    traits: [unix, macos, armv8, 64-bit]   # what code it compiles; an agent asks for the code's trait
+    same_as_host: [darwin-arm64]
     ssh:
       user: devauto
     root: /Users/devauto/robb/orchestrator
@@ -163,6 +185,8 @@ platforms:
   # agents, set up like macos-armv8. The PATH is the one their Jenkins node definitions share.
   macos-x64:
     aliases: ["mac intel", "intel mac", "macos x86_64", "macos x64"]
+    traits: [unix, macos, x64, 64-bit]   # what code it compiles; an agent asks for the code's trait
+    same_as_host: [darwin-x86_64]
     ssh:
       user: devauto
     root: /Users/devauto/robb/orchestrator

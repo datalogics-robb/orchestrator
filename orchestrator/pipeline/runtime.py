@@ -65,8 +65,10 @@ class Runtime:
     remote: RemoteBuilds
     dry_run: bool = False
     keep_worktrees: bool = False
-    platform: str | None = None
-    """`--platform`: the platform new tasks are pinned to; `local` or None leaves them local."""
+    also_on: tuple[str, ...] = ()
+    """`--also-on`: traits or platform names the operator requires of every new task in the run."""
+    local_only: bool = False
+    """`--local-only`: build on the host alone and contact no machine, whatever the agents require."""
     on_event: Callable[[str, str, str], None] = field(default=lambda key, state, note: None)
     """Progress callback: (key, state, note)."""
 
@@ -130,7 +132,8 @@ def build_runtime(
     dry_run: bool = False,
     keep_worktrees: bool = False,
     tracker: Tracker | None = None,
-    platform: str | None = None,
+    also_on: tuple[str, ...] = (),
+    local_only: bool = False,
 ) -> Runtime:
     run_id = run_id or new_run_id()
     run_dir = cfg.runs_dir / run_id
@@ -197,7 +200,8 @@ def build_runtime(
         remote=RemoteBuilds(cfg),
         dry_run=dry_run,
         keep_worktrees=keep_worktrees,
-        platform=platform,
+        also_on=also_on,
+        local_only=local_only,
     )
 
 

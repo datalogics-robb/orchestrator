@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,7 @@ from orchestrator.config.schema import Role
 from orchestrator.docs.confluence import ConfluenceError
 from orchestrator.environment import build_env, worktree_venv_bin
 from orchestrator.intake.base import TaskSpec
+from orchestrator.pipeline import platforms
 from orchestrator.pipeline.runtime import Runtime
 from orchestrator.pipeline.task import Blocked, Failed, State, TaskState
 from orchestrator.reporting import findings as findings_report
@@ -80,6 +82,163 @@ def _build_env(rt: Runtime, task: TaskState, wt_path: Path) -> dict[str, str]:
     return build_env(extra=extra, venv_bin=worktree_venv_bin(wt_path))
 
 
+HOST = "host"
+
+
+@dataclass
+class GateResult:
+    """One gate's outcome on the host and on each platform the task requires. It passes when all of them pass."""
+
+    name: str
+    parts: dict[str, StepResult] = field(default_factory=dict)
+    """Where it ran to its result: `host` (or the configured platform the host is) first, then each platform."""
+    machines: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def ok(self) -> bool:
+        return all(step.ok for step in self.parts.values())
+
+    def _label(self, where: str) -> str:
+        return f"{where} ({self.machines[where]})" if where in self.machines else where
+
+    def summary(self) -> str:
+        if len(self.parts) == 1:
+            return next(iter(self.parts.values())).summary()
+        return "\n".join(
+            f"**{self._label(where)}: {'passed' if step.ok else 'FAILED'}**\n{step.summary()}"
+            for where, step in self.parts.items()
+        )
+
+    def failure_excerpt(self, lines: int = 60) -> str:
+        failed = {where: step for where, step in self.parts.items() if not step.ok}
+        if len(self.parts) == 1:
+            return "\n\n".join(step.failure_excerpt(lines) for step in failed.values())
+        return "\n\n".join(
+            f"=== on {self._label(where)} ===\n{step.failure_excerpt(lines)}"
+            for where, step in failed.items()
+        )
+
+
+def host_label(rt: Runtime) -> str:
+    """What the host's own build is called: the configured platform it is, else `host`."""
+    names = platforms.host_platforms(rt.cfg)
+    return names[0] if names else HOST
+
+
+def _stated_requirements(rt: Runtime, task: TaskState) -> None:
+    """Record what the operator, the worker, and the reviewer have said the change needs; each is audited once."""
+    sources: list[tuple[str, list[dict[str, Any]]]] = [
+        ("operator", [{"trait": t} for t in rt.also_on] + platforms.instructed(task)),
+        ("worker", list((task.worker_result or {}).get("platform_requirements") or [])),
+        (
+            "reviewer",
+            [
+                {"trait": t, "path": f.get("path") or "", "reason": f.get("title") or ""}
+                for f in (task.review_result or {}).get("findings", [])
+                for t in f.get("requires_platforms") or []
+            ],
+        ),
+    ]
+    for source, entries in sources:
+        for added in platforms.add_requirements(task, entries, source):
+            rt.audit.record("platform_requirement", task.key, **added)
+
+
+async def _ready_platform(rt: Runtime, task: TaskState, wt: Worktree, platform: str) -> None:
+    """Give the task a machine of the platform, a directory there at the base commit, and the setup steps run."""
+    state = task.machines.setdefault(platform, {})
+    if "host" not in state:
+        machine, info = await rt.remote.pick(platform)
+        state.update(host=machine.host, tree=None, ready=False)
+        rt.audit.record(
+            "platform_required",
+            task.key,
+            platform=platform,
+            machine=machine.host,
+            covers=task.platforms_required.get(platform, []),
+            arch=info.get("arch"),
+            node_version=info.get("version"),
+        )
+        rt.store.save_task(rt.run_id, task)
+    rt.event(task.key, task.state, f"preparing {platform} ({state['host']})")
+    await rt.remote.prepare(rt, task, platform)
+    if rt.cfg.build.setup:
+        step = await rt.remote.run_step(
+            rt,
+            task,
+            wt,
+            platform,
+            "setup",
+            rt.cfg.build.setup,
+            timeout_seconds=rt.cfg.build.timeout_minutes * 60,
+            log_dir=rt.task_dir(task.key) / "logs" / platform,
+        )
+        if not step.ok:
+            raise Failed(f"build.setup failed on {platform} ({state['host']}):\n{step.failure_excerpt()}")
+    state["ready"] = True
+    rt.store.save_task(rt.run_id, task)
+
+
+def _missing_platform(rt: Runtime, unmet: list[dict[str, str]], problems: dict[str, str]) -> Blocked:
+    lines = [
+        "The change has platform-specific code that no available build machine can compile, so it would reach "
+        "CI without ever having been built:",
+        "",
+        *(f"- {platforms.describe(r)}" for r in unmet),
+        "",
+    ]
+    if problems:
+        lines += ["Machines that were tried:", "", *(f"- {p}: {why}" for p, why in problems.items()), ""]
+    configured = ", ".join(
+        f"{name} ({', '.join(sorted(platforms.traits_of(name, rt.cfg) - {name.lower()})) or 'no traits'})"
+        for name in rt.cfg.platforms
+    )
+    lines += [
+        f"Configured platforms: {configured or 'none'}.",
+        "",
+        "Fix or configure a machine and retry, or tell the task to `continue without NAME` for each requirement "
+        "to go on without building it; the pull request will say so.",
+    ]
+    return Blocked("missing-platform", "\n".join(lines))
+
+
+async def ensure_platforms(rt: Runtime, task: TaskState, wt: Worktree) -> list[str]:
+    """The platforms this task's gates run on besides the host, each with a machine that is ready.
+
+    Requirements stated since the last gate are added, the fewest platforms that cover them are
+    chosen, and new ones are prepared. A requirement nothing can build blocks the task as
+    `missing-platform` unless the operator waived it.
+    """
+    if rt.local_only or not rt.cfg.platforms:
+        return []
+    _stated_requirements(rt, task)
+    problems: dict[str, str] = {}
+    while True:
+        unmet = platforms.choose(rt.cfg, task, queue=rt.remote.queue, unusable=frozenset(problems))
+        if unmet:
+            rt.store.save_task(rt.run_id, task)
+            raise _missing_platform(rt, unmet, problems)
+        pending = [p for p in task.platforms_required if not task.machines.get(p, {}).get("ready")]
+        outcomes = await asyncio.gather(
+            *(_ready_platform(rt, task, wt, p) for p in pending), return_exceptions=True
+        )
+        retry = False
+        for platform, outcome in zip(pending, outcomes, strict=True):
+            if not isinstance(outcome, BaseException):
+                continue
+            if "host" in task.machines.get(platform, {}) or not isinstance(outcome, Failed):
+                raise outcome  # the platform has a machine and the failure is that machine's own
+            # no machine of the platform answered: another platform with the same traits may do
+            problems[platform] = str(outcome)
+            task.machines.pop(platform, None)
+            task.platforms_required.pop(platform, None)
+            rt.audit.record("platform_unusable", task.key, platform=platform, error=str(outcome))
+            retry = True
+        if not retry:
+            rt.store.save_task(rt.run_id, task)
+            return list(task.platforms_required)
+
+
 async def run_gate(
     rt: Runtime,
     task: TaskState,
@@ -89,14 +248,11 @@ async def run_gate(
     *,
     timeout_seconds: int,
     serialize: bool = False,
-) -> StepResult:
-    """A setup, build, red-check, or test step: on the task's build machine when it is pinned, else locally."""
+) -> GateResult:
+    """A build, red-check, or test step, on the host and on every platform the task requires, at the same time."""
     log_dir = rt.task_dir(task.key) / "logs"
-    if task.node:
-        return await rt.remote.run_step(
-            rt, task, wt, name, commands, timeout_seconds=timeout_seconds, log_dir=log_dir
-        )
-    return await run_step(
+    remote = await ensure_platforms(rt, task, wt)
+    local = run_step(
         name,
         commands,
         cwd=wt.path,
@@ -105,47 +261,28 @@ async def run_gate(
         log_dir=log_dir,
         serialize=serialize,
     )
-
-
-async def _setup_on_machine(rt: Runtime, task: TaskState, wt: Worktree) -> None:
-    """Pin the task to a machine of its platform, prepare its directory there, and run the setup steps."""
-    assert task.platform
-    machine = None
-    if task.node:
-        node = rt.remote.platform(task.platform).node(task.node)
-        machine = rt.remote.machine(task) if node else None
-    if machine is None:
-        machine, info = await rt.remote.pick(task.platform)
-        task.node = machine.host
+    steps = await asyncio.gather(
+        local,
+        *(
+            rt.remote.run_step(
+                rt, task, wt, p, name, commands, timeout_seconds=timeout_seconds, log_dir=log_dir / p
+            )
+            for p in remote
+        ),
+        return_exceptions=True,
+    )
+    for step in steps:
+        if isinstance(step, BaseException):
+            raise step
+    gate = GateResult(name, machines={p: task.machines[p]["host"] for p in remote})
+    for where, step in zip([host_label(rt) if remote else HOST, *remote], steps, strict=True):
+        assert isinstance(step, StepResult)
+        gate.parts[where] = step
+    if remote:
         rt.audit.record(
-            "pinned",
-            task.key,
-            platform=task.platform,
-            machine=machine.host,
-            trigger=task.platform_trigger,
-            arch=info.get("arch"),
-            node_version=info.get("version"),
+            "gate", task.key, name=name, results={where: step.ok for where, step in gate.parts.items()}
         )
-        rt.store.save_task(rt.run_id, task)
-    rt.event(task.key, task.state, f"on {task.platform} ({task.node})")
-    await rt.remote.prepare(rt, task)
-    timeout = rt.cfg.build.timeout_minutes * 60
-    if rt.cfg.build.local_setup:
-        step = await run_step(
-            "local-setup",
-            rt.cfg.build.local_setup,
-            cwd=wt.path,
-            env=lambda: _build_env(rt, task, wt.path),
-            timeout_seconds=timeout,
-            log_dir=rt.task_dir(task.key) / "logs",
-            serialize=True,
-        )
-        if not step.ok:
-            raise Failed(f"build.local_setup failed:\n{step.failure_excerpt()}")
-    if rt.cfg.build.setup:
-        step = await run_gate(rt, task, wt, "setup", rt.cfg.build.setup, timeout_seconds=timeout)
-        if not step.ok:
-            raise Failed(f"build.setup failed on {task.node}:\n{step.failure_excerpt()}")
+    return gate
 
 
 def _limits(rt: Runtime, role: Role) -> Limits:
@@ -428,11 +565,7 @@ async def stage_worktree(rt: Runtime, spec: TaskSpec, task: TaskState) -> State:
     if src.exists():
         shutil.copytree(src, dst, dirs_exist_ok=True)
     env = lambda: _build_env(rt, task, wt.path)  # noqa: E731 - venv appears after setup
-    if task.platform is None and rt.platform and rt.platform != "local":
-        task.platform, task.platform_trigger = rt.platform, "operator"
-    if task.platform:
-        await _setup_on_machine(rt, task, wt)
-    elif rt.cfg.build.setup:
+    if rt.cfg.build.setup:
         step = await run_step(
             "setup",
             rt.cfg.build.setup,
@@ -470,6 +603,8 @@ def _prompt_common(rt: Runtime, spec: TaskSpec, task: TaskState, wt: Worktree, r
         "task": task,
         "worktree": str(wt.path),
         "base_branch": wt.base,
+        "remote": wt.remote,
+        "base_ref": wt.base_ref,
         "context_files": files,
         "build": rt.cfg.build,
         "test": rt.cfg.test,
@@ -490,7 +625,31 @@ def _prompt_common(rt: Runtime, spec: TaskSpec, task: TaskState, wt: Worktree, r
         "decisions": task.decisions,
         "interrupted": task.interrupted or "",
         "instructions": task.instructions,
-        "platform": task.platform if task.platform and task.platform != "local" else "",
+        "platforms": _platform_context(rt, task),
+    }
+
+
+def _platform_context(rt: Runtime, task: TaskState) -> dict[str, Any] | None:
+    """What an agent is told about platforms: the host's traits and each configured platform. None when it is moot."""
+    if rt.local_only or not any(p.nodes for p in rt.cfg.platforms.values()):
+        return None
+    return {
+        "host": host_label(rt),
+        "host_traits": sorted(platforms.host_traits(rt.cfg)),
+        "configured": [
+            {
+                "name": name,
+                "traits": [t for t in p.traits if t.lower() != name.lower()],
+                "aliases": list(p.aliases),
+                "is_host": name in platforms.host_platforms(rt.cfg),
+                "machine": task.machines.get(name, {}).get("host", ""),
+                "covers": task.platforms_required.get(name, []),
+            }
+            for name, p in rt.cfg.platforms.items()
+        ],
+        "required": {name: task.machines.get(name, {}).get("host", "") for name in task.platforms_required},
+        "requirements": [platforms.describe(r) for r in task.requirements],
+        "waived": sorted(platforms.waived(task)),
     }
 
 
@@ -615,7 +774,7 @@ async def stage_test(rt: Runtime, spec: TaskSpec, task: TaskState) -> State:
     if not commands:
         rt.audit.record("tests", task.key, ok=True, commands=[], note="no tests selected")
         return "COMMITTING"
-    step: StepResult = await run_gate(
+    step = await run_gate(
         rt, task, wt, f"test-r{task.round}", commands, timeout_seconds=rt.cfg.test.timeout_minutes * 60
     )
     rt.audit.record("tests", task.key, ok=step.ok, commands=commands, round=task.round)
@@ -675,6 +834,16 @@ async def stage_commit(rt: Runtime, spec: TaskSpec, task: TaskState) -> State:
     return "REVIEWING"
 
 
+async def _review_added_platforms(rt: Runtime, task: TaskState) -> bool:
+    """Whether the review named platform-specific code that no gate has built yet."""
+    if rt.local_only or not rt.cfg.platforms:
+        return False
+    _stated_requirements(rt, task)
+    unmet = platforms.choose(rt.cfg, task, queue=rt.remote.queue)
+    rt.store.save_task(rt.run_id, task)
+    return bool(unmet) or any(not task.machines.get(p, {}).get("ready") for p in task.platforms_required)
+
+
 async def stage_review(rt: Runtime, spec: TaskSpec, task: TaskState) -> State:
     wt = _worktree(rt, task)
     diff = await rt.worktrees.diff(wt)
@@ -718,6 +887,10 @@ async def stage_review(rt: Runtime, spec: TaskSpec, task: TaskState) -> State:
     if cwd != wt.path:
         await rt.worktrees.remove(cwd, force=True)
     if review.verdict == "approve" or not review.actionable:
+        if await _review_added_platforms(rt, task):
+            return (
+                "BUILDING"  # code the reviewer found unbuilt is built before the push; no fix round is used
+            )
         return "PUSHING"
     md = ["## Review findings to address", ""]
     for f in review.actionable:
@@ -755,6 +928,29 @@ async def stage_push(rt: Runtime, spec: TaskSpec, task: TaskState) -> State:
     return "OPENING_PR"
 
 
+def platform_lines(rt: Runtime, task: TaskState) -> list[str]:
+    """Where the build and the tests above ran, and which platform-specific code each machine covered."""
+    if not task.requirements:
+        return []
+    by_trait = {r["trait"]: r for r in task.requirements}
+    lines = ["", "### Built and tested on", "", f"- {host_label(rt)} (the orchestrator host)"]
+    on_host = platforms.host_traits(rt.cfg)
+    for requirement in task.requirements:
+        if set(requirement["trait"].split("+")) <= on_host:
+            lines.append(f"    covers {platforms.describe(requirement)}")
+    for platform, traits in task.platforms_required.items():
+        lines.append(f"- {platform} ({task.machines.get(platform, {}).get('host', 'no machine')})")
+        lines += [f"    covers {platforms.describe(by_trait[t])}" for t in traits if t in by_trait]
+    waived = [by_trait[t] for t in sorted(platforms.waived(task)) if t in by_trait]
+    if waived:
+        lines += ["", "Not built, by the operator's decision:", ""]
+        lines += [f"- {platforms.describe(r)}" for r in waived]
+    others = [p for p, cfg in rt.cfg.platforms.items() if cfg.nodes and p not in task.platforms_required]
+    if others:
+        lines += ["", f"Left to CI (no code specific to them): {', '.join(others)}."]
+    return lines
+
+
 def pr_body(rt: Runtime, spec: TaskSpec, task: TaskState) -> str:
     worker = task.worker_result or {}
     review = task.review_result or {}
@@ -786,6 +982,7 @@ def pr_body(rt: Runtime, spec: TaskSpec, task: TaskState) -> str:
             lines += [task.red_evidence, "```", "", "</details>", ""]
     lines += ["## Tests run", ""]
     lines += [f"- `{' '.join(c)}`" for c in task.tests_run] or ["- none selected"]
+    lines += platform_lines(rt, task)
     if worker.get("test_rationale"):
         lines += ["", worker["test_rationale"]]
     lines += [

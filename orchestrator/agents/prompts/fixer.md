@@ -7,7 +7,7 @@ An earlier agent session implemented this issue in the worktree at `{{ worktree 
 
 > {{ previous_summary }}
 
-Inspect `git diff origin/{{ base_branch }}` to see the current change. Context files are under `.orchestrator/context/`.
+Inspect `git diff {{ base_ref }}` to see the current change. Context files are under `.orchestrator/context/`.
 {% endif %}
 
 The change did not pass validation. Address everything below, then rebuild and rerun the relevant tests before finishing.
@@ -32,4 +32,4 @@ Same as before: work only in the worktree and granted shares, do not run {% for 
 
 ## When you are done
 
-Reply with only the JSON object in the same format as before (`status` completed or blocked, `summary`, `changed_paths`, `tests_selected`, `test_rationale`, `copied_files`, and `blocked` when applicable). The summary should describe the whole change, not only this round.
+Reply with only the JSON object in the same format as before (`status` completed or blocked, `summary`, `changed_paths`,{% if platforms %} `platform_requirements`,{% endif %} `tests_selected`, `test_rationale`, `copied_files`, and `blocked` when applicable). The summary should describe the whole change, not only this round.

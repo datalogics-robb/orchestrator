@@ -66,6 +66,9 @@ Only a JSON object in the standard worker contract. `summary` becomes the pull r
   "status": "completed",
   "summary": "...",
   "changed_paths": ["..."],
+{% if platforms %}
+  "platform_requirements": [{"trait": "linux", "path": "src/file.cpp", "conditional": "#ifdef __linux__", "reason": "why this host does not build it"}],
+{% endif %}
   "tests_selected": ["exact commands, red tests first"],
   "test_rationale": "...",
   "copied_files": [{"from": "share:path", "to": "share:path"}]

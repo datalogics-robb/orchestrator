@@ -171,7 +171,6 @@ mcp:
 
 build:
   setup: []                                    # e.g. ["python mkenv.py"] for a Python target
-  local_setup: []                              # what the host needs when the build runs on a platform machine
   commands: []                                 # e.g. ["make -j8 debug"]
   timeout_minutes: 40
   env: {}
@@ -229,9 +228,11 @@ hooks:
   after_worktree: []
   before_pr: []
 
-# platforms:                            # build machines for `run --platform NAME`, reached over ssh
+# platforms:                            # where platform-specific code is built: this host, and machines over ssh
 #   linux-armv8:
 #     aliases: [aarch64, arm64]
+#     traits: [unix, linux, armv8]        # an agent asks for the code's trait; any platform listing it will do
+#     same_as_host: []                    # e.g. [linux-aarch64]: on such a host the local build is this platform
 #     ssh: {user: builder, identity_file: ~/.ssh/build_key}
 #     root: /home/builder/orchestrator    # task directories and the node script
 #     checkout: /home/builder/repo        # optional clone to start task directories from
@@ -252,20 +253,36 @@ web:                                    # `orchestrator serve`: the status page 
 """
 
 
-PLATFORM_OPTION = typer.Option(
+ALSO_ON_OPTION = typer.Option(
     None,
-    "--platform",
-    help="Pin new tasks to a platform under `platforms`: their setup, build, red check, and tests run on one of "
-    "its build machines over ssh, while the agents stay here. `local` keeps them here. On resume it applies only "
-    "to tasks not yet pinned.",
+    "--also-on",
+    metavar="TRAIT",
+    help="Also build and test each task on a platform with this trait (`linux`, `unix+armv8`) or of this name, "
+    "whatever the agents find in the code. Repeatable. Without it, a task builds on this host and on the fewest "
+    "platforms that cover the platform-specific code its agents say the host does not build.",
+)
+LOCAL_ONLY_OPTION = typer.Option(
+    False,
+    "--local-only",
+    help="Build on this host alone and contact no build machine. The agents are not asked which platform-specific "
+    "code the change touches, so none of it is built anywhere but here.",
 )
 
 
-def _check_platform(cfg: Config, platform: str | None) -> None:
-    if platform and platform != "local" and platform not in cfg.platforms:
-        known = ", ".join(["local", *cfg.platforms])
-        err.print(f"[red]--platform {platform}: not configured; known: {known}[/red]")
+def _check_also_on(cfg: Config, also_on: list[str] | None, local_only: bool) -> tuple[str, ...]:
+    """The operator's requirements, each one something a configured platform can build."""
+    from orchestrator.pipeline import platforms
+
+    wanted = tuple(platforms.normalize(t) for t in also_on or [])
+    if wanted and local_only:
+        err.print("[red]give --also-on or --local-only, not both[/red]")
         raise typer.Exit(2)
+    for trait in wanted:
+        if not any(set(trait.split("+")) <= platforms.traits_of(name, cfg) for name in cfg.platforms):
+            known = ", ".join(sorted(platforms.known_traits(cfg))) or "none configured"
+            err.print(f"[red]--also-on {trait}: no configured platform has it; known: {known}[/red]")
+            raise typer.Exit(2)
+    return wanted
 
 
 def _load(config: Path) -> Config:
@@ -385,7 +402,8 @@ async def _run(
     approve: str | None = None,
     revise: str | None = None,
     decisions: str = "",
-    platform: str | None = None,
+    also_on: tuple[str, ...] = (),
+    local_only: bool = False,
 ) -> int:
     from orchestrator.intake.base import ExplicitKeys
     from orchestrator.pipeline import feature
@@ -394,7 +412,13 @@ async def _run(
     from orchestrator.reporting.run_report import run_report_markdown, write_run_report
 
     rt = build_runtime(
-        cfg, config, run_id=resume_id, dry_run=dry_run, keep_worktrees=keep_worktrees, platform=platform
+        cfg,
+        config,
+        run_id=resume_id,
+        dry_run=dry_run,
+        keep_worktrees=keep_worktrees,
+        also_on=also_on,
+        local_only=local_only,
     )
     existing = {}
     if resume_id:
@@ -447,7 +471,9 @@ async def _run(
             for spec in specs:
                 task = TaskState(key=spec.key, summary=spec.issue.summary)
                 await stages.stage_context(rt, spec, task)
-                fake = Worktree(rt.task_dir(spec.key), "preview", cfg.repo.base_branch)
+                fake = Worktree(
+                    rt.task_dir(spec.key), "preview", cfg.repo.base_branch, remote=cfg.repo.remote
+                )
                 ctx_src = rt.task_dir(spec.key) / "context"
                 dst = fake.path / ".orchestrator" / "context"
                 dst.mkdir(parents=True, exist_ok=True)
@@ -533,7 +559,8 @@ def run(
         help="Fetch the issue and Confluence context, print the rendered worker prompt, and exit without "
         "creating a worktree or running an agent.",
     ),
-    platform: str | None = PLATFORM_OPTION,
+    also_on: list[str] | None = ALSO_ON_OPTION,
+    local_only: bool = LOCAL_ONLY_OPTION,
     workflow: str = typer.Option(
         "auto",
         "--workflow",
@@ -561,7 +588,7 @@ def run(
         err.print(f"[red]not Jira keys: {', '.join(bad)}; expected the form PROJ-123[/red]")
         raise typer.Exit(2)
     cfg = _load(config)
-    _check_platform(cfg, platform)
+    wanted = _check_also_on(cfg, also_on, local_only)
     if max_parallel:
         cfg = cfg.model_copy(
             update={"scheduler": cfg.scheduler.model_copy(update={"max_parallel": max_parallel})}
@@ -576,7 +603,8 @@ def run(
             resume_id=None,
             show_prompt=show_prompt,
             workflow=None if workflow == "auto" else workflow,
-            platform=platform,
+            also_on=wanted,
+            local_only=local_only,
         )
     )
     raise typer.Exit(code)
@@ -621,7 +649,8 @@ def resume(
         help="Send a paused feature task's specification (AWAITING_APPROVAL) or tests (RED_REVIEW) back to be "
         "rewritten. Requires --decisions saying what to change.",
     ),
-    platform: str | None = PLATFORM_OPTION,
+    also_on: list[str] | None = ALSO_ON_OPTION,
+    local_only: bool = LOCAL_ONLY_OPTION,
     decisions: Path | None = typer.Option(
         None,
         "--decisions",
@@ -640,7 +669,7 @@ def resume(
     --dry-run stays a dry run.
     """
     cfg = _load(config)
-    _check_platform(cfg, platform)
+    wanted = _check_also_on(cfg, also_on, local_only)
     if revise and decisions is None:
         err.print("[red]--revise needs --decisions FILE with what to change[/red]")
         raise typer.Exit(2)
@@ -662,7 +691,8 @@ def resume(
             approve=approve.upper() if approve else None,
             revise=revise.upper() if revise else None,
             decisions=decisions.read_text(encoding="utf-8") if decisions else "",
-            platform=platform,
+            also_on=wanted,
+            local_only=local_only,
         )
     )
     raise typer.Exit(code)

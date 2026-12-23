@@ -25,10 +25,22 @@ class CopiedFile(Contract):
     to: str
 
 
+class PlatformRequirement(Contract):
+    """Platform-specific code the change touches that the orchestrator host does not compile or execute."""
+
+    trait: str
+    """As general as the code: `linux`, `unix`, `macos+armv8`, or a platform's name."""
+    path: str = ""
+    conditional: str = ""
+    """What selects the code: the preprocessor condition, the platform directory, the build file."""
+    reason: str = ""
+
+
 class WorkerResult(Contract):
     status: Literal["completed", "blocked"]
     summary: str = ""
     changed_paths: list[str] = []
+    platform_requirements: list[PlatformRequirement] = []
     tests_selected: list[str] = []
     test_rationale: str = ""
     copied_files: list[CopiedFile] = []
@@ -62,6 +74,8 @@ class Finding(Contract):
     title: str = ""
     detail: str = ""
     suggested_fix: str = ""
+    requires_platforms: list[str] = []
+    """Traits of platform-specific code the change touches that no build covered; the orchestrator builds there."""
     spec_gap: bool = False
     """The finding asks for behaviour the approved specification does not cover. It is a question
     for the approver, not a defect the worker must fix."""

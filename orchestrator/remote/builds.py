@@ -1,10 +1,12 @@
-"""Remote builds for the pipeline: pin a task to a machine, keep its directory in sync, run steps there.
+"""Remote builds for the pipeline: a task's directory on a machine of each platform it needs, kept in sync.
 
-A task pinned to a platform keeps one machine for its whole life (`task.platform`, `task.node`).
-Its gates (setup, build, red check, tests) sync the local worktree first and then run on that
-machine, each command holding one of the machine's `max_concurrent_builds` permits. Output
-naming the machine's source directory is rewritten to the local worktree, so excerpts and logs
-point at files the agents can open.
+A task keeps one machine per required platform for its whole life (`task.machines`). A gate
+(setup, build, red check, tests) syncs the local worktree to that machine and then runs there.
+A machine runs one step at a time (`max_concurrent_builds`): the slot is taken for the step and
+released when it ends, so tasks take turns on a machine while each keeps its own directory. The
+slots live in this process: the orchestrator is one daemon, and nothing else shares the machines
+through it. Output naming the machine's source directory is rewritten to the local worktree, so
+excerpts and logs point at files the agents can open.
 """
 
 from __future__ import annotations
@@ -28,6 +30,11 @@ INDEX_FILE = "node-index"
 PAYLOAD_FILE = "node-sync.tar"
 
 
+def _per_platform(name: str, platform: str) -> str:
+    """A task's sync files are kept per platform: each machine has received its own history of syncs."""
+    return f"{name}-{platform}"
+
+
 def _failed(e: NodeError) -> Failed:
     return Failed(str(e), transient=e.transient)
 
@@ -38,6 +45,8 @@ class RemoteBuilds:
     _semaphores: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, asyncio.Semaphore]] = (
         weakref.WeakKeyDictionary()
     )
+    _load: dict[str, int] = {}
+    """Steps running or waiting on each machine (`platform/host`), across every task in the process."""
 
     def __init__(self, cfg: Config, transport: Transport | None = None) -> None:
         self.cfg = cfg
@@ -49,13 +58,19 @@ class RemoteBuilds:
         except KeyError:
             raise Failed(f"platform {name!r} is not configured under platforms") from None
 
-    def machine(self, task: TaskState) -> Machine:
-        assert task.platform and task.node
-        cfg = self.platform(task.platform)
-        node = cfg.node(task.node)
+    def machine(self, task: TaskState, platform: str) -> Machine:
+        """The machine the task keeps for the platform."""
+        host = task.machines[platform]["host"]
+        cfg = self.platform(platform)
+        node = cfg.node(host)
         if node is None:
-            raise Failed(f"{task.node} is no longer configured for platform {task.platform}")
-        return Machine(task.platform, cfg, node)
+            raise Failed(f"{host} is no longer configured for platform {platform}")
+        return Machine(platform, cfg, node)
+
+    def queue(self, platform: str) -> int:
+        """Steps running or waiting on the platform's least busy machine."""
+        hosts = [f"{platform}/{n.host}" for n in self.platform(platform).nodes]
+        return min((RemoteBuilds._load.get(h, 0) for h in hosts), default=0)
 
     def client(self, machine: Machine) -> NodeClient:
         return NodeClient(machine, self.transport)
@@ -69,7 +84,7 @@ class RemoteBuilds:
         return sem
 
     async def pick(self, platform: str) -> tuple[Machine, dict[str, object]]:
-        """The reachable machine of the platform with the fewest running jobs (config order breaks ties)."""
+        """The reachable machine of the platform with the fewest running and waiting steps (config order breaks ties)."""
         candidates = machines(platform, self.platform(platform))
         answers = await asyncio.gather(
             *(self.client(m).ensure_installed() for m in candidates), return_exceptions=True
@@ -84,7 +99,8 @@ class RemoteBuilds:
             if m.checkout and not (isinstance(checkout, dict) and checkout.get("exists")):
                 problems.append(f"{m.host}: checkout {m.checkout} does not exist")
                 continue
-            usable.append((int(info.get("running_jobs", 0)), i, m, info))  # type: ignore[call-overload]
+            busy = int(info.get("running_jobs", 0)) + RemoteBuilds._load.get(f"{platform}/{m.host}", 0)  # type: ignore[call-overload]
+            usable.append((busy, i, m, info))
         if not usable:
             raise Failed(f"no build machine for {platform} is usable: " + "; ".join(problems), transient=True)
         _, _, machine, info = min(usable, key=lambda u: (u[0], u[1]))
@@ -99,7 +115,7 @@ class RemoteBuilds:
             return
         client = self.client(machine)
         try:
-            await client.ensure_installed()  # a task pinned earlier may meet a node script without `mounts`
+            await client.ensure_installed()  # a task started earlier may meet a node script without `mounts`
             states = await client.mounts()
         except NodeError as e:
             raise _failed(e) from e
@@ -115,9 +131,9 @@ class RemoteBuilds:
             rt.audit.record("node_mount_error", task.key, machine=machine.host, missing=missing)
             raise Failed(f"{machine.host}: required share not mounted: " + "; ".join(missing))
 
-    async def prepare(self, rt: Runtime, task: TaskState) -> None:
-        """A fresh task directory on the task's machine at the base commit; the next sync starts from there."""
-        machine = self.machine(task)
+    async def prepare(self, rt: Runtime, task: TaskState, platform: str) -> None:
+        """A fresh task directory on the platform's machine at the base commit; the next sync starts from there."""
+        machine = self.machine(task, platform)
         assert task.base_sha
         await self.ensure_mounts(rt, task, machine)
         try:
@@ -126,19 +142,23 @@ class RemoteBuilds:
             )
         except NodeError as e:
             raise _failed(e) from e
-        (rt.task_dir(task.key) / INDEX_FILE).unlink(missing_ok=True)
-        task.node_tree = None
-        rt.audit.record("node_prepare", task.key, machine=machine.host, base_sha=task.base_sha)
+        (rt.task_dir(task.key) / _per_platform(INDEX_FILE, platform)).unlink(missing_ok=True)
+        task.machines[platform]["tree"] = None
+        rt.audit.record(
+            "node_prepare", task.key, platform=platform, machine=machine.host, base_sha=task.base_sha
+        )
 
-    async def sync(self, rt: Runtime, task: TaskState, wt: Worktree) -> None:
-        """Send the worktree's changes since the last sync to the machine."""
-        machine = self.machine(task)
+    async def sync(self, rt: Runtime, task: TaskState, wt: Worktree, platform: str) -> None:
+        """Send the worktree's changes since the platform's last sync to its machine."""
+        machine = self.machine(task, platform)
+        state = task.machines[platform]
         base = task.base_sha if machine.checkout else None
-        new_tree = await delta.snapshot(wt.path, rt.task_dir(task.key) / INDEX_FILE, base)
-        old_tree = task.node_tree or (f"{base}^{{tree}}" if base else delta.EMPTY_TREE)
+        index = rt.task_dir(task.key) / _per_platform(INDEX_FILE, platform)
+        new_tree = await delta.snapshot(wt.path, index, base)
+        old_tree = state.get("tree") or (f"{base}^{{tree}}" if base else delta.EMPTY_TREE)
         changes = await delta.changes(wt.path, old_tree, new_tree)
         if changes:
-            payload = rt.task_dir(task.key) / PAYLOAD_FILE
+            payload = rt.task_dir(task.key) / _per_platform(PAYLOAD_FILE, platform)
             counts = delta.write_payload(wt.path, changes, payload)
             try:
                 await self.client(machine).sync(rt.run_id, task.key, payload)
@@ -146,8 +166,8 @@ class RemoteBuilds:
                 raise _failed(e) from e
             finally:
                 payload.unlink(missing_ok=True)
-            rt.audit.record("node_sync", task.key, machine=machine.host, **counts)
-        task.node_tree = new_tree
+            rt.audit.record("node_sync", task.key, platform=platform, machine=machine.host, **counts)
+        state["tree"] = new_tree
         rt.store.save_task(rt.run_id, task)
 
     async def run_step(
@@ -155,50 +175,64 @@ class RemoteBuilds:
         rt: Runtime,
         task: TaskState,
         wt: Worktree,
+        platform: str,
         name: str,
         commands: list[list[str]],
         *,
         timeout_seconds: int,
         log_dir: Path,
     ) -> StepResult:
-        """Like `build.runner.run_step`, on the task's machine: sync, then run each command until one fails."""
-        machine = self.machine(task)
+        """Like `build.runner.run_step`, on the platform's machine: sync, then run each command until one fails.
+
+        The step holds one of the machine's slots from its first command to its last, so another
+        task's step starts there only when this one has ended.
+        """
+        machine = self.machine(task, platform)
         client = self.client(machine)
-        await self.ensure_mounts(rt, task, machine)
-        await self.sync(rt, task, wt)
         step = StepResult(name)
         log_dir.mkdir(parents=True, exist_ok=True)
         remote_src = machine.task_src(rt.run_id, task.key)
-        for i, argv in enumerate(commands):
-            job = f"{name}-{i:02d}"
+        key = f"{machine.platform}/{machine.host}"
+        RemoteBuilds._load[key] = RemoteBuilds._load.get(key, 0) + 1
+        try:
             async with self._semaphore(machine):
-                try:
-                    outcome = await client.run(
-                        rt.run_id, task.key, job, argv, dict(machine.cfg.env), timeout_seconds
+                await self.ensure_mounts(rt, task, machine)
+                await self.sync(rt, task, wt, platform)
+                for i, argv in enumerate(commands):
+                    job = f"{name}-{i:02d}"
+                    try:
+                        outcome = await client.run(
+                            rt.run_id, task.key, job, argv, dict(machine.cfg.env), timeout_seconds
+                        )
+                    except NodeError as e:
+                        raise _failed(e) from e
+                    text = outcome.stdout + ("\n--- stderr ---\n" + outcome.stderr if outcome.stderr else "")
+                    log_path = log_dir / f"{job}.log"
+                    log_path.write_text(text.replace(remote_src, str(wt.path)), encoding="utf-8")
+                    step.results.append(CommandResult(argv, outcome.exit_code, outcome.timed_out, log_path))
+                    rt.audit.record(
+                        "remote_command",
+                        task.key,
+                        platform=platform,
+                        machine=machine.host,
+                        argv=argv,
+                        exit_code=outcome.exit_code,
+                        timed_out=outcome.timed_out,
                     )
-                except NodeError as e:
-                    raise _failed(e) from e
-            text = outcome.stdout + ("\n--- stderr ---\n" + outcome.stderr if outcome.stderr else "")
-            log_path = log_dir / f"{job}.log"
-            log_path.write_text(text.replace(remote_src, str(wt.path)), encoding="utf-8")
-            step.results.append(CommandResult(argv, outcome.exit_code, outcome.timed_out, log_path))
-            rt.audit.record(
-                "remote_command",
-                task.key,
-                machine=machine.host,
-                argv=argv,
-                exit_code=outcome.exit_code,
-                timed_out=outcome.timed_out,
-            )
-            if not step.results[-1].ok:
-                break
+                    if not step.results[-1].ok:
+                        break
+        finally:
+            RemoteBuilds._load[key] -= 1
         return step
 
     async def clean(self, rt: Runtime, task: TaskState) -> None:
-        """Remove the task's directory on its machine. A failure is audited, never raised."""
-        try:
-            machine = self.machine(task)
-            await self.client(machine).clean(rt.run_id, task.key)
-            rt.audit.record("node_clean", task.key, machine=machine.host)
-        except (NodeError, Failed) as e:
-            rt.audit.record("node_clean_error", task.key, machine=task.node, error=str(e))
+        """Remove the task's directory on every machine it used. A failure is audited, never raised."""
+        for platform, state in task.machines.items():
+            try:
+                machine = self.machine(task, platform)
+                await self.client(machine).clean(rt.run_id, task.key)
+                rt.audit.record("node_clean", task.key, platform=platform, machine=machine.host)
+            except (NodeError, Failed) as e:
+                rt.audit.record(
+                    "node_clean_error", task.key, platform=platform, machine=state.get("host"), error=str(e)
+                )

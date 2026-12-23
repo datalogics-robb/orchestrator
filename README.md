@@ -305,16 +305,36 @@ credentials, and the ssh keys for the build machines:
 
 ## Builds on other platforms
 
-Some bugs only reproduce on one platform. `run --platform linux-armv8 KEY` pins the run's tasks to
-a build machine of that platform under `platforms:`. Their setup, build, red check, and tests run
-there over ssh, while the agents, pre-commit, commit, review, and PR stay on this host. Before
-each gate the worktree's changes since the last sync are sent, and build output is rewritten to
-local paths so agents can open the files it names. Without `--platform` nothing is contacted.
+The product is cross-platform, and a change often touches code this host does not compile: a
+branch under `#ifdef __linux__`, a file in a macOS directory. That code is built and tested on a
+platform that compiles it before the pull request opens, so CI is the second check and not the
+first build.
+
+No task is pinned to a platform, and nothing is built elsewhere by default. The worker, fixer, and
+reviewer examine the code the change touches and state what the host cannot build as traits, as
+general as the code: `linux` for code under a Linux conditional, `unix` for code for every
+non-Windows system, an architecture only for architecture-specific code. Each platform under
+`platforms:` lists its `traits`, and the orchestrator builds on the fewest platforms that cover
+what was stated: code that is only `linux`-specific builds on one Linux machine of either
+architecture. CI's matrix is not repeated.
+
+Setup, the build, the red check, and the tests then run on this host and on each of those
+platforms over ssh, at the same time. A failure on any of them goes back to the worker with that
+platform's log, its paths rewritten to the local worktree. The agents, pre-commit, the commit, the
+review, and the PR always stay on this host. A machine runs one step at a time, so tasks take
+turns on it. The PR says what was built where and why.
+
+When no reachable machine can build a requirement, the task is blocked as `missing-platform`
+rather than sent to CI unbuilt. Tell the task `continue without NAME` to go on without it, or
+`build on NAME` to add a platform; `run --also-on NAME` adds one for a whole run, and
+`run --local-only` keeps a run on this host. A platform with `same_as_host` is this host's own
+build when the orchestrator runs there, which is how a Windows host covers `windows` code with
+no Windows build machine. `docs/remote-builds-design.md` has the rules.
 
 ```bash
 bin/orchestrator nodes check            # connect to each machine and report what it has (read-only)
 bin/orchestrator nodes install          # copy the node script to <root>/node.py on each machine
-bin/orchestrator run --platform linux-armv8 --dry-run APDFL-1234
+bin/orchestrator run --also-on linux --dry-run APDFL-1234   # build on a Linux machine whatever the agents find
 bin/orchestrator nodes clean --older-than 7d
 ```
 

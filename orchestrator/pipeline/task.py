@@ -56,14 +56,16 @@ class TaskState:
     branch: str | None = None
     worktree_path: str | None = None
     base_sha: str | None = None
-    platform: str | None = None
-    """The configured platform whose build machine runs this task's gates; None builds locally."""
-    platform_trigger: Literal["operator", ""] = ""
-    """Why the task is pinned: `operator` means `--platform` (the bug-report triggers come later)."""
-    node: str | None = None
-    """The build machine (host) the task is pinned to, kept for the task's whole life."""
-    node_tree: str | None = None
-    """The git tree id the machine's copy of the worktree matches, after the last sync."""
+    requirements: list[dict[str, str]] = field(default_factory=list)
+    """Platform-specific code the host does not build, as stated by the agents or the operator: each has
+    `trait` (`linux`, `unix+armv8`, or a platform's name), `source`, and optionally `path`, `conditional`,
+    and `reason`. Entries are only ever added."""
+    platforms_required: dict[str, list[str]] = field(default_factory=dict)
+    """The platforms the task's gates run on besides the host, each with the requirement traits it covers.
+    A platform, once chosen, stays for the task's whole life."""
+    machines: dict[str, dict[str, Any]] = field(default_factory=dict)
+    """Per required platform: `host` (the build machine it keeps), `tree` (the git tree id the machine's
+    copy of the worktree matches after the last sync), and `ready` (its directory is prepared and set up)."""
     spec: dict[str, Any] | None = None
     """Feature workflow: the specification the worker produced (acceptance criteria, API, tests)."""
     spec_review: dict[str, Any] | None = None
@@ -139,6 +141,14 @@ class TaskState:
     def from_json(cls, data: dict[str, Any]) -> TaskState:
         data = dict(data)
         data["history"] = [tuple(h) for h in data.get("history", [])]
+        # a checkpoint from when a task was pinned to one platform becomes a one-platform requirement
+        platform, node, tree = data.pop("platform", None), data.pop("node", None), data.pop("node_tree", None)
+        data.pop("platform_trigger", None)
+        if platform and platform != "local" and "requirements" not in data:
+            data["requirements"] = [{"trait": platform, "source": "operator"}]
+            data["platforms_required"] = {platform: [platform]}
+            if node:
+                data["machines"] = {platform: {"host": node, "tree": tree, "ready": True}}
         return cls(**data)
 
 
