@@ -16,6 +16,7 @@ import yaml
 
 from orchestrator.config.loader import ConfigError, SecretError, load_bot_config
 from orchestrator.config.schema import BotConfig, Config
+from orchestrator.pipeline.scheduler import reopen
 from orchestrator.reporting.audit import AuditLog, Redactor
 from orchestrator.slack import format as fmt
 from orchestrator.slack.bot import Project, SlackBot
@@ -87,6 +88,14 @@ def test_chatter_starts_nothing(text: str) -> None:
         ("ask: which files changed", "BLOCKED", "ask", "which files changed"),
         ("What did you change", "DONE", "ask", "What did you change"),
         ("retry", "FAILED", "retry", ""),
+        (
+            "The build machine is fixed, continue there.",
+            "FAILED",
+            "instruct",
+            "The build machine is fixed, continue there.",
+        ),
+        ("What failed?", "FAILED", "ask", "What failed?"),
+        ("Carry on", "FIXING", "ask", "Carry on"),
     ],
 )
 def test_a_reply_means_what_the_task_can_take(text: str, state: str, action: str, rest: str) -> None:
@@ -329,8 +338,33 @@ async def test_a_blocked_task_is_explained_and_an_instruction_sends_it_back(
             ("instruction", "slack:U0ROBB (Robb)"),
         ]
         assert any("Reopened PROJ-1 with your instruction" in p for p in h.slack.posts("2.1"))
+        assert any("took that as a question" in p and "`instruct:`" in p for p in h.slack.posts("2.1"))
         resumed = next(c for c in fakes.CALLS["worker"] if "Fix it in SetModifiedDate anyway." in c.prompt)
         assert resumed.session == "worker-session"
+
+
+@pytest.mark.usefixtures("fake_runners")
+async def test_a_failed_task_takes_an_instruction_and_runs_its_stage_again(
+    config_dict: dict, config_path: Path, tmp_path: Path
+) -> None:
+    async with _bot(config_dict, config_path, tmp_path, dry_run=True) as h:
+        fakes.SCRIPT["worker"].append(dict(BLOCKED_OUTPUT))
+        await h.bot.handle(_message("look at PROJ-1", "2.1"))
+        await h.settle()
+        run_id = h.bot.threads.get(CHANNEL, "2.1").run_id  # type: ignore[union-attr]
+        task = h.store.load_tasks(run_id)["PROJ-1"]
+        reopen(task)
+        task.error = "build.setup failed on linux-x64 (cougar)"
+        task.transition("FAILED")
+        h.store.save_task(run_id, task)
+
+        await h.bot.handle(_message("The machine is fixed, carry on there.", "2.2", thread_ts="2.1"))
+        await h.settle()
+        task = h.store.load_tasks(run_id)["PROJ-1"]
+        assert task.state == "DONE" and task.instructions == ["The machine is fixed, carry on there."]
+        assert any(
+            "Reopened PROJ-1 with your instruction" in p and "again" in p for p in h.slack.posts("2.1")
+        )
 
 
 @pytest.mark.usefixtures("fake_runners")

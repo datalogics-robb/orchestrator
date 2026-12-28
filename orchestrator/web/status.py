@@ -403,7 +403,7 @@ def task_actions(
     actions: list[TaskAction] = []
     if worktree_exists:
         actions.append("ask")
-    if task.state == "BLOCKED" and task.workflow == "bugfix":
+    if task.state in ("BLOCKED", "FAILED") and task.workflow == "bugfix":
         actions.append("instruct")
     if task.paused:
         actions.append("approve")

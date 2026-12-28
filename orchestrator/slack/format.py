@@ -163,7 +163,12 @@ def outcome_text(detail: TaskDetail) -> str:
         return (
             f":x: {key} hit an orchestrator error in {detail.stopped_at}: "
             f"{escape((detail.reason or '').splitlines()[0] if detail.reason else 'unknown')}. "
-            "That is an infrastructure problem, not the issue; reply `retry` once it is fixed."
+            "That is an infrastructure problem, not the issue; reply `retry` once it is fixed"
+            + (
+                ", or reply with an instruction to run that step again with it."
+                if detail.workflow == "bugfix"
+                else "."
+            )
         )
     if detail.review:
         doc = mrkdwn((detail.review.markdown or "(the document is missing)").strip())
@@ -172,6 +177,34 @@ def outcome_text(detail: TaskDetail) -> str:
             "Reply `approve` (or `approve: <decisions>`), or reply with what to change to send it back."
         )
     return f"{key}: {STAGES.get(detail.state, detail.state)}."
+
+
+def asked_text(task: TaskState) -> str:
+    """How a reply taken as a question was read, and what to reply to have the task act instead."""
+    text = (
+        f":thinking_face: I took that as a question for the worker on {task.key}. It answers read-only, and "
+        f"{task.key} stays {STAGES.get(task.state, task.state)}."
+    )
+    if task.state in ("BLOCKED", "FAILED"):
+        if task.workflow == "bugfix":
+            return text + " To have it acted on, start the reply with `instruct:`; or reply `retry`."
+        return text + " Reply `retry` to run it again."
+    if task.paused:
+        return text + " Reply `approve`, or start the reply with `revise:` to send it back."
+    if task.state == "DONE":
+        return text
+    return text + " Reply `resume` to carry on with the task."
+
+
+def instructed_text(key: str, was: str, now: str) -> str:
+    """How a reply taken as an instruction was read, and what the task does with it."""
+    text = f":arrow_forward: Reopened {key} with your instruction; "
+    if was == "FAILED":
+        return (
+            text
+            + f"it is {STAGES.get(now, now)} again, and the worker sees the instruction at its next turn."
+        )
+    return text + "the worker carries on."
 
 
 def answer_text(key: str, entry: dict[str, str]) -> str:

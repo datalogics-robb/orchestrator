@@ -186,9 +186,10 @@ message box for talking to the task's worker:
 - **Ask** sends a question. The worker answers from its own session, so it remembers what it did,
   with read-only access to the worktree and shares. The task doesn't change. The run is held while
   the worker answers, and the answer appears in the panel's conversation.
-- **Instruct and retry** (blocked bugfix tasks only) records your instruction, reopens just that
-  task, and resumes the run. A task the worker blocked goes back to the worker; one that ran out
-  of fix rounds or had nothing to commit goes back as a fix round. The worker's session continues
+- **Instruct and retry** (blocked and failed bugfix tasks only) records your instruction, reopens
+  just that task, and resumes the run. A task the worker blocked goes back to the worker; one that
+  ran out of fix rounds or had nothing to commit goes back as a fix round. A failed task stopped
+  on an orchestrator error, so the stage that failed runs again. The worker's session continues
   with your instruction, which every later worker prompt also carries. If the task then completes,
   the usual build, tests, review, and PR follow.
 
@@ -244,8 +245,9 @@ Replies in the thread reach the work. They do the same things as the web page's 
 
 - **A question** (ending in `?`, or starting `ask:`) goes to the worker, which answers in its
   own session with read-only access. The answer is posted in the thread.
-- **For a blocked task,** any other reply is an instruction. The task is reopened with it and
-  the worker carries on.
+- **For a blocked or failed task,** any other reply is an instruction. The task is reopened with
+  it: a blocked task goes back to the worker, and a failed one runs the stage that failed again.
+- The bot says in the thread how it took each reply, and what to reply when it took it wrong.
 - **For a task waiting for approval,** `approve` (or `approve: <decisions>`) accepts it. Any other
   reply sends it back to be rewritten.
 - `status`, `cancel`, `resume` (after a restart or a cancel), `retry` (failed and blocked tasks),

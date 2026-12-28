@@ -506,8 +506,8 @@ function renderDetail(d) {
     if (can("instruct")) {
       hint += "Instruct and retry: reopens this task where it stopped and resumes the worker with your instruction; " +
         "if it then completes, the usual build, tests, review, and pull request follow.";
-    } else if (d.state === "BLOCKED") {
-      hint += "Instruct and retry applies to bugfix tasks only; retry a blocked feature task with Retry blocked on the Runs tab.";
+    } else if (d.state === "BLOCKED" || d.state === "FAILED") {
+      hint += "Instruct and retry applies to bugfix tasks only; retry a blocked or failed feature task from the Runs tab.";
     }
     if (can("approve")) {
       hint += `Approve: accepts the ${d.review.what}, with what you wrote as binding decisions, and the run continues. `;

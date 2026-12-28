@@ -102,8 +102,8 @@ def parse_reply(text: str, state: str) -> Reply:
 
     A bare word is a command (`status`, `cancel`, `approve`, ...); `ask:`, `instruct:`, `approve:` and
     `revise:` say explicitly what the rest is. Otherwise a question mark makes it a question, and the
-    rest depends on the task: an instruction for a blocked task, a revision for one waiting for
-    approval, and a question for any other.
+    rest depends on the task: an instruction for a blocked or failed task, a revision for one waiting
+    for approval, and a question for any other.
     """
     body = _MENTION.sub("", plain(text)).strip()
     key = None
@@ -119,7 +119,7 @@ def parse_reply(text: str, state: str) -> Reply:
         return Reply(action, m.group("rest").strip(), key)
     if body.endswith("?"):
         return Reply("ask", body, key)
-    if state == "BLOCKED":
+    if state in ("BLOCKED", "FAILED"):
         return Reply("instruct", body, key)
     if state in ("AWAITING_APPROVAL", "RED_REVIEW"):
         return Reply("revise", body, key)
@@ -128,7 +128,8 @@ def parse_reply(text: str, state: str) -> Reply:
 
 HELP = """Reply in this thread to talk to the work:
 • a question (ending in `?`, or starting `ask:`) goes to the worker, which answers read-only
-• for a *blocked* task, anything else is an instruction: the task is reopened with it and the worker carries on
+• for a *blocked* or *failed* task, anything else is an instruction: the task is reopened with it. A blocked task goes back to the worker; a failed one runs the step that failed again
 • for a task *waiting for approval*: `approve` (or `approve: <decisions>`), or anything else to send it back
 • `status` · `cancel` · `resume` (after a restart or cancel) · `retry` (retry failed and blocked tasks)
-The worker can only be reached when it has stopped; while it is working, cancel it first."""
+The worker can only be reached when it has stopped; while it is working, cancel it first.
+I say how I took each reply; start it with `ask:` or `instruct:` when I get it wrong."""

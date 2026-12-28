@@ -339,7 +339,7 @@ class SlackBot:
             return tasks.get(reply.key)
         if len(tasks) == 1:
             return next(iter(tasks.values()))
-        waiting = [t for t in tasks.values() if t.state == "BLOCKED" or t.paused]
+        waiting = [t for t in tasks.values() if t.state in ("BLOCKED", "FAILED") or t.paused]
         return waiting[0] if len(waiting) == 1 else None
 
     async def _reply(self, event: dict[str, Any], thread_ts: str) -> None:
@@ -404,6 +404,12 @@ class SlackBot:
             retry = action == "retry"
             await runs.resume(run_id, retry_failed=retry, retry_blocked=retry, client=by)
             await self._react(reply_ts, "arrow_forward")
+            await self._say(
+                here,
+                ":arrow_forward: Running the failed and blocked tasks again from where they stopped."
+                if retry
+                else ":arrow_forward: Carrying on with the run from where it stopped.",
+            )
         elif task is None:
             keys = ", ".join(tasks)
             await self._say(
@@ -419,6 +425,7 @@ class SlackBot:
         elif action == "approve":
             await runs.approve(run_id, task.key, reply.text, client=by)
             await self._react(reply_ts, "thumbsup")
+            await self._say(here, f":thumbsup: Approved {task.key}; the run carries on.")
         elif action == "revise":
             await runs.revise(run_id, task.key, reply.text, client=by)
             await self._say(
@@ -426,12 +433,12 @@ class SlackBot:
             )
         elif action == "instruct":
             await runs.instruct(run_id, task.key, reply.text, client=by)
-            await self._say(
-                here, f":arrow_forward: Reopened {task.key} with your instruction; the worker carries on."
-            )
+            now = project.store.load_tasks(run_id)[task.key].state
+            await self._say(here, fmt.instructed_text(task.key, task.state, now))
         elif action == "ask":
             await runs.ask(run_id, task.key, reply.text, client=by)
             await self._react(reply_ts, "thinking_face")
+            await self._say(here, fmt.asked_text(task))
 
     @staticmethod
     def _status(project: Project, run_id: str, tasks: dict[str, TaskState]) -> str:

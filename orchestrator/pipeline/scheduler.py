@@ -27,20 +27,23 @@ def reopen(task: TaskState) -> None:
 
 
 def reopen_with_instruction(task: TaskState, instruction: str, by: str) -> None:
-    """Send a BLOCKED bugfix task back to the worker with the operator's instruction.
+    """Reopen a BLOCKED or FAILED bugfix task with the operator's instruction.
 
-    A task the worker blocked in WORKING goes back to WORKING. One that stopped later (fix rounds
+    A task the worker blocked in WORKING goes back to WORKING. One that was blocked later (fix rounds
     used up, nothing to commit) goes to FIXING, keeping the last fix reason, so the worker acts on
-    the instruction before the gates run again. Either way the worker's session is resumed, and
-    every later worker prompt carries the instruction.
+    the instruction before the gates run again. A FAILED task stopped on an orchestrator error, not
+    on the work, so it goes back to the stage that failed and that stage runs again. In every case
+    the instruction is recorded first, so it applies to that stage (a platform waiver, say), and
+    every later worker prompt carries it.
     """
-    if task.state != "BLOCKED":
-        raise ValueError(f"{task.key} is {task.state}, not BLOCKED")
+    if task.state not in ("BLOCKED", "FAILED"):
+        raise ValueError(f"{task.key} is {task.state}, not BLOCKED or FAILED")
     if task.workflow != "bugfix":
         raise ValueError(f"{task.key} is a {task.workflow} task; only bugfix tasks take instructions")
+    failed = task.state == "FAILED"
     task.say("instruction", instruction.strip(), by)
     reopen(task)
-    if task.state != "WORKING":
+    if not failed and task.state != "WORKING":
         task.fix_reason = task.fix_reason or "The operator reopened this task after it was blocked."
         task.transition("FIXING")
 

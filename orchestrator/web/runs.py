@@ -9,7 +9,7 @@ ones are left `interrupted`, which `web.resume_on_start` picks up again.
 
 The operator can also talk to a task's worker. A question (`ask`) holds the run like a resume does,
 so nothing else drives it meanwhile, runs the worker read-only, and hands the run back in the status
-it had. An instruction (`instruct`) reopens one BLOCKED task with the operator's text and resumes the
+it had. An instruction (`instruct`) reopens one BLOCKED or FAILED task with the operator's text and resumes the
 run. An approval or a revision (`approve`, `revise`) moves one paused feature task on with the
 operator's decisions and resumes the run.
 
@@ -101,13 +101,15 @@ def _check_instructable(run_id: str, tasks: dict[str, TaskState], key: str) -> N
     task = tasks.get(key)
     if task is None:
         raise ControlError(f"run {run_id} has no task {key}", 404)
-    if task.state != "BLOCKED":
+    if task.state not in ("BLOCKED", "FAILED"):
         raise ControlError(
-            f"{key} is {task.state}; only a blocked task can be sent back with instructions", 409
+            f"{key} is {task.state}; only a blocked or failed task can be reopened with instructions", 409
         )
     if task.workflow != "bugfix":
         raise ControlError(
-            f"{key} is a {task.workflow} task; send it back with an approval or revision instead", 409
+            f"{key} is a {task.workflow} task, which takes no instructions; retry it, or approve or revise it "
+            "when it is waiting for that",
+            409,
         )
 
 
@@ -256,7 +258,7 @@ class RunManager:
     ) -> Submitted:
         """Queue a run nothing is driving, from its checkpoints; retried FAILED or BLOCKED tasks are reopened.
 
-        `instruct` is (key, instruction): that BLOCKED task is reopened with the operator's instruction.
+        `instruct` is (key, instruction): that BLOCKED or FAILED task is reopened with the operator's instruction.
         `decide` is (key, approve or revise, decisions): that paused task moves on with them.
         """
         async with self._submitting:
@@ -317,7 +319,7 @@ class RunManager:
             return Submitted(run_id, [s.key for s in specs], row.dry_run)
 
     async def instruct(self, run_id: str, key: str, instruction: str, *, client: str) -> Submitted:
-        """Reopen a BLOCKED bugfix task with the operator's instruction and queue its run."""
+        """Reopen a BLOCKED or FAILED bugfix task with the operator's instruction and queue its run."""
         if not instruction.strip():
             raise ControlError("write the instruction for the worker first")
         return await self.resume(run_id, instruct=(key, instruction.strip()), client=client)

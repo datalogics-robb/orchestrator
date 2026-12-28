@@ -433,9 +433,10 @@ Below that is a message box with two actions, offered by one pure rule (`status.
   question holds the run as a resume does: the daemon claims it, so nothing else drives it while
   the worker answers, keeps its heartbeat fresh, and can cancel it. Afterwards the run is
   released in the status it had before.
-- **Instruct and retry** (`POST …/instruct`, BLOCKED bugfix tasks): `scheduler.reopen_with_instruction`
+- **Instruct and retry** (`POST …/instruct`, BLOCKED and FAILED bugfix tasks): `scheduler.reopen_with_instruction`
   records the instruction and reopens only that task. A task blocked in WORKING goes back to
-  WORKING. One that stopped later goes to FIXING and keeps its last fix reason. The run is then
+  WORKING. One that was blocked later goes to FIXING and keeps its last fix reason. A FAILED task
+  goes back to the stage that failed, with no fix round. The run is then
   resumed like `retry_blocked`, but for that one task. `stage_work` resumes the worker's session
   when the task carries instructions, and the worker and fixer prompts list every instruction
   (`_instructions.md`), so a later fix round still sees them. Feature tasks are refused, because

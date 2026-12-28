@@ -109,7 +109,7 @@ async def test_an_instruction_sends_the_blocked_task_back_to_the_worker(
     assert resumed.session == "worker-session" and "## The operator's instructions" in resumed.prompt
     assert resumed.access.worktree == "workspace-write"
     assert d["state"] == "DONE" and [m["kind"] for m in d["conversation"]] == ["instruction"]
-    assert again.status_code == 409 and "only a blocked task" in again.json()["detail"]
+    assert again.status_code == 409 and "only a blocked or failed task" in again.json()["detail"]
     audit = (cfg.runs_dir / run_id / "audit.jsonl").read_text(encoding="utf-8")
     assert '"event": "instructed"' in audit
 
@@ -134,6 +134,16 @@ def test_reopening_with_an_instruction_returns_to_the_worker() -> None:
         reopen_with_instruction(TaskState(key="PROJ-4", state="DONE"), "x", "op")
 
 
+def test_an_instruction_to_a_failed_task_runs_the_failed_stage_again() -> None:
+    failed = TaskState(key="PROJ-1", fix_reason="## Test failures")
+    for state in ("WORKING", "BUILDING", "FAILED"):
+        failed.transition(state)  # type: ignore[arg-type]
+    failed.error = "build.setup failed on linux-x64"
+    reopen_with_instruction(failed, "continue without linux", "op")
+    assert failed.state == "BUILDING" and failed.error is None
+    assert failed.instructions == ["continue without linux"]
+
+
 @pytest.mark.parametrize(
     ("state", "workflow", "run_status", "worktree", "revision", "expected"),
     [
@@ -142,7 +152,8 @@ def test_reopening_with_an_instruction_returns_to_the_worker() -> None:
         ("BLOCKED", "feature", "finished", True, 0, ["ask"]),
         ("BLOCKED", "bugfix", "running", True, 0, []),
         ("BLOCKED", "bugfix", "queued", True, 0, []),
-        ("FAILED", "bugfix", "interrupted", True, 0, ["ask"]),
+        ("FAILED", "bugfix", "finished", True, 0, ["ask", "instruct"]),
+        ("FAILED", "feature", "finished", True, 0, ["ask"]),
         ("DONE", "bugfix", "finished", False, 0, []),
         ("AWAITING_APPROVAL", "feature", "paused", True, 0, ["ask", "approve", "revise"]),
         ("AWAITING_APPROVAL", "feature", "paused", True, 2, ["ask", "approve"]),  # no revision left
